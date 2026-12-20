@@ -1,19 +1,13 @@
-"""Prepare the FastAPI English documentation corpus for VeriRAG.
-
-Reads raw Markdown files and referenced docs_src snippets, cleans MkDocs
-syntax/HTML/macros, preserves line breaks and indentation inside fenced code
-blocks, splits by headings and word/line windows, merges small chunks within
-each section, and writes data/corpus.jsonl alongside summary statistics.
-"""
+"""Prepare multi-source documentation corpus and near-duplicate clusters for VeriRAG."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import random
 import re
 import statistics
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +35,8 @@ FENCE_RE = re.compile(r"(^```[^\n]*\n.*?^```[ \t]*$)", re.MULTILINE | re.DOTALL)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 ADMONITION_OPEN_RE = re.compile(r"^([ \t]*)///\s*([A-Za-z0-9_-]+)(?:\s*\|\s*(.+?))?\s*$")
 ADMONITION_CLOSE_RE = re.compile(r"^[ \t]*///\s*$")
+BANG_ADMONITION_RE = re.compile(r'^([ \t]*)(?:!!!|\?\?\?\+?)\s+([A-Za-z0-9_-]+)(?:\s+"(.+?)")?\s*$')
+MKDOCS_COLON_MACRO_RE = re.compile(r"^[ \t]*:::\s+\S+.*$")
 TAB_RE = re.compile(r'^([ \t]*)===\s+"(.+?)"\s*$')
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>\n]*>")
@@ -85,11 +81,17 @@ def _clean_prose_segment(segment: str) -> str:
 
     cleaned_lines: list[str] = []
     for line in segment.splitlines():
-        if ADMONITION_CLOSE_RE.match(line):
+        if ADMONITION_CLOSE_RE.match(line) or MKDOCS_COLON_MACRO_RE.match(line):
             continue
         admon_match = ADMONITION_OPEN_RE.match(line)
         if admon_match:
             indent, kind, title = admon_match.groups()
+            label = title.strip() if title else kind.strip().capitalize()
+            cleaned_lines.append(f"{indent}{label}:")
+            continue
+        bang_admon = BANG_ADMONITION_RE.match(line)
+        if bang_admon:
+            indent, kind, title = bang_admon.groups()
             label = title.strip() if title else kind.strip().capitalize()
             cleaned_lines.append(f"{indent}{label}:")
             continue
@@ -179,7 +181,6 @@ def _word_count(text: str) -> int:
 
 
 def _chunk_prose_words(text: str, max_words: int, overlap_words: int) -> list[str]:
-    """Whitespace-normalize prose and split into overlapping word windows."""
     words = text.split()
     if not words:
         return []
@@ -229,7 +230,6 @@ def _chunk_code_block_by_lines(fence_block: str, max_words: int, overlap_words: 
                 break
             cur_words += lw
             end += 1
-            # Prefer breaking at blank lines or unindented lines (top-level statements)
             if end < n and (not code_lines[end].strip() or not code_lines[end].startswith((" ", "\t"))):
                 last_stmt_boundary = end
 
@@ -237,7 +237,6 @@ def _chunk_code_block_by_lines(fence_block: str, max_words: int, overlap_words: 
             end = last_stmt_boundary
 
         slice_lines = code_lines[start:end]
-        # Fallback if a single line exceeds budget
         if len(slice_lines) == 1 and _word_count(slice_lines[0]) > budget:
             for sub in _chunk_prose_words(slice_lines[0], budget, min(overlap_words, budget // 2)):
                 chunks.append(f"{open_fence}\n{sub}\n{close_fence}")
@@ -247,7 +246,6 @@ def _chunk_code_block_by_lines(fence_block: str, max_words: int, overlap_words: 
         if end >= n:
             break
 
-        # Compute line-level overlap up to overlap_words
         ov_words = 0
         next_start = end
         while next_start > start + 1 and ov_words < overlap_words:
@@ -312,11 +310,10 @@ def chunk_section(section_body: str, max_words: int, overlap_words: int) -> list
 
 def merge_small_chunks(
     chunks: list[str], min_words: int = 20, max_words: int = 180
-) -> tuple[list[str], int, list[str]]:
+) -> tuple[list[str], int]:
     """Merge chunks under min_words into previous (preferred) or next chunk in same section."""
     if len(chunks) <= 1:
-        unmerged = [c for c in chunks if _word_count(c) < min_words]
-        return list(chunks), 0, unmerged
+        return list(chunks), 0
 
     result = list(chunks)
     merged_count = 0
@@ -334,141 +331,225 @@ def merge_small_chunks(
                 merged_count += 1
                 continue
         i += 1
-
-    unmerged = [c for c in result if _word_count(c) < min_words]
-    return result, merged_count, unmerged
+    return result, merged_count
 
 
-def build_corpus(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Process all Markdown docs according to config and return passages + stats."""
-    corpus_cfg = config["corpus"]
+def build_near_dup_clusters(
+    passages: list[dict[str, Any]], ngram_size: int = 5, threshold: float = 0.9
+) -> tuple[dict[str, str], list[int]]:
+    """Find connected components of passages with word n-gram Jaccard >= threshold."""
+    shingles: list[set[tuple[str, ...]]] = []
+    inv: dict[tuple[str, ...], list[int]] = defaultdict(list)
+
+    for idx, p in enumerate(passages):
+        words = p["text"].split()
+        s = (
+            {tuple(words[i : i + ngram_size]) for i in range(len(words) - ngram_size + 1)}
+            if len(words) >= ngram_size
+            else set()
+        )
+        shingles.append(s)
+        for gram in s:
+            inv[gram].append(idx)
+
+    adj: dict[int, set[int]] = defaultdict(set)
+    checked: set[tuple[int, int]] = set()
+    for idxs in inv.values():
+        if len(idxs) < 2:
+            continue
+        for a in range(len(idxs)):
+            for b in range(a + 1, len(idxs)):
+                i, j = idxs[a], idxs[b]
+                if i > j:
+                    i, j = j, i
+                if (i, j) in checked:
+                    continue
+                checked.add((i, j))
+                s1, s2 = shingles[i], shingles[j]
+                if not s1 or not s2:
+                    continue
+                inter = len(s1 & s2)
+                if inter / (len(s1) + len(s2) - inter) >= threshold:
+                    adj[i].add(j)
+                    adj[j].add(i)
+
+    visited: set[int] = set()
+    components: list[list[int]] = []
+    for start in sorted(adj):
+        if start in visited:
+            continue
+        comp: list[int] = []
+        queue = deque([start])
+        visited.add(start)
+        while queue:
+            cur = queue.popleft()
+            comp.append(cur)
+            for nxt in adj[cur]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        if len(comp) >= 2:
+            components.append(sorted(comp))
+
+    components.sort(key=lambda c: (-len(c), passages[c[0]]["id"]))
+    dup_clusters: dict[str, str] = {}
+    cluster_sizes: list[int] = []
+    for cid_num, comp in enumerate(components):
+        cid = f"dup_{cid_num:03d}"
+        cluster_sizes.append(len(comp))
+        for idx in comp:
+            dup_clusters[passages[idx]["id"]] = cid
+
+    return dup_clusters, cluster_sizes
+
+
+def _percentile(sorted_vals: list[int], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    pos = (len(sorted_vals) - 1) * (q / 100.0)
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def build_corpus(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, Any]]:
+    """Process all configured sources into passages and near-duplicate clusters."""
     chunk_cfg = config["chunking"]
-
-    raw_dir = Path(corpus_cfg["raw_dir"])
-    docs_dir = Path(corpus_cfg["docs_dir"])
-    commit_hash = corpus_cfg["commit_hash"]
+    dedup_cfg = config.get("dedup", {})
 
     max_words = int(chunk_cfg["max_words"])
     overlap_words = int(chunk_cfg["overlap_words"])
     keep_fences = bool(chunk_cfg.get("keep_fenced_code_blocks", True))
     drop_empty_pages = bool(chunk_cfg.get("drop_empty_pages", True))
 
-    md_files = sorted(docs_dir.rglob("*.md"))
     passages: list[dict[str, Any]] = []
-    dropped_empty_pages = 0
-    dropped_empty_chunks = 0
+    per_source_chunks: dict[str, int] = defaultdict(int)
+    per_source_short: dict[str, int] = defaultdict(int)
+    per_source_pages: dict[str, int] = defaultdict(int)
     merged_small_count = 0
-    unmerged_small_passages: list[dict[str, Any]] = []
-    active_pages = 0
 
-    for md_path in md_files:
-        rel_doc = md_path.relative_to(docs_dir).as_posix()
-        page_key = rel_doc[:-3] if rel_doc.endswith(".md") else rel_doc
-        source_path = md_path.relative_to(raw_dir).as_posix()
-        fallback_title = Path(page_key).name.replace("-", " ").replace("_", " ").title()
+    for src in config["sources"]:
+        source_name = src["name"]
+        raw_dir = Path(src["raw_dir"])
+        docs_dir = Path(src["docs_dir"])
+        commit_hash = src["commit_hash"]
+        exclude_dirs = set(src.get("exclude_dirs", []))
+        exclude_files = set(src.get("exclude_files", []))
 
-        raw_text = md_path.read_text(encoding="utf-8", errors="replace")
-        cleaned = clean_markdown(raw_text, raw_dir=raw_dir, keep_fenced_code_blocks=keep_fences)
-        if not cleaned.strip():
-            if drop_empty_pages:
-                dropped_empty_pages += 1
+        for md_path in sorted(docs_dir.rglob("*.md")):
+            rel_doc = md_path.relative_to(docs_dir).as_posix()
+            rel_parts = Path(rel_doc).parts
+            if rel_parts[0] in exclude_dirs or rel_doc in exclude_files:
                 continue
 
-        sections = split_by_headings(cleaned, fallback_page_title=fallback_title)
-        if not sections:
-            if drop_empty_pages:
-                dropped_empty_pages += 1
+            page_key = rel_doc[:-3] if rel_doc.endswith(".md") else rel_doc
+            source_path = md_path.relative_to(raw_dir).as_posix()
+            fallback_title = Path(page_key).name.replace("-", " ").replace("_", " ").title()
+
+            raw_text = md_path.read_text(encoding="utf-8", errors="replace")
+            cleaned = clean_markdown(raw_text, raw_dir=raw_dir, keep_fenced_code_blocks=keep_fences)
+            if not cleaned.strip() and drop_empty_pages:
                 continue
 
-        page_chunk_idx = 0
-        for section_title, section_body in sections:
-            raw_chunks = chunk_section(section_body, max_words=max_words, overlap_words=overlap_words)
-            if not raw_chunks:
-                dropped_empty_chunks += 1
+            sections = split_by_headings(cleaned, fallback_page_title=fallback_title)
+            if not sections and drop_empty_pages:
                 continue
-            merged_chunks, merged_here, _ = merge_small_chunks(
-                raw_chunks, min_words=20, max_words=max_words
-            )
-            merged_small_count += merged_here
 
-            for chunk_text in merged_chunks:
-                if not chunk_text.strip():
-                    dropped_empty_chunks += 1
+            page_chunk_idx = 0
+            for section_title, section_body in sections:
+                raw_chunks = chunk_section(section_body, max_words=max_words, overlap_words=overlap_words)
+                if not raw_chunks:
                     continue
-                passage = {
-                    "id": f"{page_key}::{page_chunk_idx}",
-                    "title": section_title,
-                    "text": chunk_text,
-                    "source_path": source_path,
-                    "commit_hash": commit_hash,
-                }
-                passages.append(passage)
-                if _word_count(chunk_text) < 20:
-                    unmerged_small_passages.append(passage)
-                page_chunk_idx += 1
+                merged_chunks, merged_here = merge_small_chunks(
+                    raw_chunks, min_words=20, max_words=max_words
+                )
+                merged_small_count += merged_here
 
-        if page_chunk_idx > 0:
-            active_pages += 1
-        elif drop_empty_pages:
-            dropped_empty_pages += 1
+                for chunk_text in merged_chunks:
+                    if not chunk_text.strip():
+                        continue
+                    wc = _word_count(chunk_text)
+                    is_short = wc < 20
+                    passages.append(
+                        {
+                            "id": f"{source_name}/{page_key}::{page_chunk_idx}",
+                            "source": source_name,
+                            "title": section_title,
+                            "text": chunk_text,
+                            "source_path": source_path,
+                            "commit_hash": commit_hash,
+                            "short": is_short,
+                            "in_cluster": False,
+                        }
+                    )
+                    per_source_chunks[source_name] += 1
+                    if is_short:
+                        per_source_short[source_name] += 1
+                    page_chunk_idx += 1
 
-    word_counts = [_word_count(p["text"]) for p in passages]
+            if page_chunk_idx > 0:
+                per_source_pages[source_name] += 1
+
+    dup_clusters, cluster_sizes = build_near_dup_clusters(
+        passages,
+        ngram_size=int(dedup_cfg.get("ngram_size", 5)),
+        threshold=float(dedup_cfg.get("similarity_threshold", 0.9)),
+    )
+    for p in passages:
+        p["in_cluster"] = p["id"] in dup_clusters
+
+    word_counts = sorted(_word_count(p["text"]) for p in passages)
     stats = {
-        "total_md_files": len(md_files),
-        "active_pages": active_pages,
-        "dropped_empty_pages": dropped_empty_pages,
-        "dropped_empty_chunks": dropped_empty_chunks,
+        "total_chunks": len(passages),
+        "per_source_pages": dict(per_source_pages),
+        "per_source_chunks": dict(per_source_chunks),
+        "per_source_short_under_20": dict(per_source_short),
         "merged_small_chunks": merged_small_count,
-        "unmerged_small_chunks_count": len(unmerged_small_passages),
-        "unmerged_small_chunks": unmerged_small_passages,
-        "chunk_count": len(passages),
-        "word_count_min": min(word_counts) if word_counts else 0,
-        "word_count_median": statistics.median(word_counts) if word_counts else 0,
-        "word_count_max": max(word_counts) if word_counts else 0,
+        "p10": _percentile(word_counts, 10),
+        "p50": _percentile(word_counts, 50),
+        "p90": _percentile(word_counts, 90),
+        "p99": _percentile(word_counts, 99),
+        "cluster_count": len(cluster_sizes),
+        "clustered_passages": len(dup_clusters),
+        "largest_10_cluster_sizes": cluster_sizes[:10],
     }
-    return passages, stats
+    return passages, dup_clusters, stats
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prepare VeriRAG corpus from FastAPI docs.")
+    parser = argparse.ArgumentParser(description="Prepare multi-source VeriRAG corpus.")
     parser.add_argument("--config", default="configs/chunking.yaml", help="Path to chunking YAML config.")
-    parser.add_argument("--print-sample", type=int, default=0, help="Print N random chunks in full.")
     args = parser.parse_args()
 
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    passages, stats = build_corpus(config)
+    passages, dup_clusters, stats = build_corpus(config)
 
-    output_path = Path(config["corpus"]["output_path"])
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8") as f:
+    corpus_path = Path(config["output"]["corpus_path"])
+    corpus_path.parent.mkdir(parents=True, exist_ok=True)
+    with corpus_path.open("w", encoding="utf-8") as f:
         for passage in passages:
             f.write(json.dumps(passage, ensure_ascii=False) + "\n")
 
-    sha256 = hashlib.sha256(output_path.read_bytes()).hexdigest()
+    clusters_path = Path(config["output"]["dup_clusters_path"])
+    clusters_path.parent.mkdir(parents=True, exist_ok=True)
+    clusters_path.write_text(json.dumps(dup_clusters, indent=2) + "\n", encoding="utf-8")
+
+    sha256 = hashlib.sha256(corpus_path.read_bytes()).hexdigest()
 
     print("=== Corpus Stats ===")
     for k, v in stats.items():
-        if k == "unmerged_small_chunks":
-            continue
         print(f"{k}: {v}")
     print(f"corpus_sha256: {sha256}")
 
-    if stats["unmerged_small_chunks"]:
-        print("\n=== Unmerged Small Chunks (<20 words) ===")
-        for p in stats["unmerged_small_chunks"]:
-            print(f"- {p['id']} ({_word_count(p['text'])} words) | {p['title']} | {p['text']!r}")
+    by_size = sorted(passages, key=lambda p: (_word_count(p["text"]), p["id"]))
+    print("\n=== 5 Smallest Chunks ===")
+    for p in by_size[:5]:
+        print(f"\n[id={p['id']} | words={_word_count(p['text'])}] title={p['title']}\n{p['text']}")
 
-    if args.print_sample > 0 and passages:
-        rng = random.Random(int(config.get("seed", 42)))
-        sample = rng.sample(passages, min(args.print_sample, len(passages)))
-        print(f"\n=== {len(sample)} Random Chunks (seed={config.get('seed', 42)}) ===")
-        for idx, p in enumerate(sample, 1):
-            wc = _word_count(p["text"])
-            print(f"\n--- Sample {idx} | id={p['id']} | words={wc} ---")
-            print(f"title: {p['title']}")
-            print(f"source_path: {p['source_path']}")
-            print(f"commit_hash: {p['commit_hash']}")
-            print(f"text:\n{p['text']}")
+    print("\n=== 5 Largest Chunks ===")
+    for p in by_size[-5:]:
+        print(f"\n[id={p['id']} | words={_word_count(p['text'])}] title={p['title']}\n{p['text']}")
 
 
 if __name__ == "__main__":

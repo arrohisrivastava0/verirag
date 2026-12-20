@@ -30,9 +30,12 @@ def test_corpus_not_empty(corpus_passages: list[dict]) -> None:
     assert len(corpus_passages) > 0
 
 
-def test_ids_unique(corpus_passages: list[dict]) -> None:
+def test_ids_unique_and_prefixed(corpus_passages: list[dict]) -> None:
     ids = [p["id"] for p in corpus_passages]
     assert len(ids) == len(set(ids))
+    for p in corpus_passages:
+        assert p["source"] in {"fastapi", "pydantic"}
+        assert p["id"].startswith(f"{p['source']}/")
 
 
 def test_no_empty_text(corpus_passages: list[dict]) -> None:
@@ -47,11 +50,18 @@ def test_chunk_word_limit(corpus_passages: list[dict]) -> None:
         assert word_count <= 200, f"Passage {p['id']} exceeded 200 words: {word_count}"
 
 
+def test_boolean_flags(corpus_passages: list[dict]) -> None:
+    for p in corpus_passages:
+        assert isinstance(p["in_cluster"], bool)
+        assert isinstance(p["short"], bool)
+        assert p["short"] == (len(p["text"].split()) < 20)
+
+
 def test_every_passage_has_commit_hash(corpus_passages: list[dict]) -> None:
     config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
-    expected_hash = config["corpus"]["commit_hash"]
+    expected_by_source = {s["name"]: s["commit_hash"] for s in config["sources"]}
     for p in corpus_passages:
-        assert p.get("commit_hash") == expected_hash
+        assert p.get("commit_hash") == expected_by_source[p["source"]]
 
 
 def test_corpus_sha256_matches_docs() -> None:

@@ -1,13 +1,51 @@
 # Frozen chunking configuration for Phase 1 corpus preparation.
-# Do not modify once evaluation labeling begins.
+# Do not modify max_words or overlap_words once evaluation labeling begins.
 
-corpus:
-  repo_url: "https://github.com/tiangolo/fastapi"
-  tag: "0.168.3"
-  commit_hash: "be154114d8e42cb8700f6da5e674581ee45acca0"
-  raw_dir: "data/raw"
-  docs_dir: "data/raw/docs/en/docs"
-  output_path: "data/corpus.jsonl"
+sources:
+  - name: "fastapi"
+    repo_url: "https://github.com/tiangolo/fastapi"
+    tag: "0.168.3"
+    commit_hash: "be154114d8e42cb8700f6da5e674581ee45acca0"
+    raw_dir: "data/raw"
+    docs_dir: "data/raw/docs/en/docs"
+    exclude_dirs:
+      - "reference"
+    exclude_files:
+      - "_llm-test.md"
+      - "fastapi-people.md"
+      - "help-fastapi.md"
+      - "external-links.md"
+      - "management.md"
+      - "translations.md"
+      - "contributing.md"
+      - "about/index.md"
+      - "agent-banner.md"
+      - "learn/index.md"
+      - "newsletter.md"
+      - "resources/index.md"
+      - "translation-banner.md"
+      - "release-notes.md"
+
+  - name: "pydantic"
+    repo_url: "https://github.com/pydantic/pydantic"
+    tag: "v2.14.4"
+    commit_hash: "1642a816171707dd8c58da6fff8061a59348402c"
+    raw_dir: "data/raw/pydantic"
+    docs_dir: "data/raw/pydantic/docs"
+    exclude_dirs:
+      - "api"
+      - "integrations"
+    exclude_files:
+      - "contributing.md"
+      - "pydantic_people.md"
+      - "help_with_pydantic.md"
+      - "enterprise-support.md"
+      - "changelog.md"
+      - "release-notes.md"
+
+output:
+  corpus_path: "data/corpus.jsonl"
+  dup_clusters_path: "data/dup_clusters.json"
 
 chunking:
   split_by_headings: true
@@ -15,5 +53,9 @@ chunking:
   overlap_words: 30
   keep_fenced_code_blocks: true
   drop_empty_pages: true
+
+dedup:
+  ngram_size: 5
+  similarity_threshold: 0.9
 
 seed: 42
