@@ -212,9 +212,61 @@ def test_qtype_and_answerable_consistency() -> None:
     }
     assert any("at least 2 gold_ids" in e for e in validate_question(r4, valid_ids))
 
+    # Single with 0 or 2 gold_ids must fail; 1 gold_id must pass
+    r_single_zero = {
+        "qid": "q0005",
+        "question": "Q?",
+        "answerable": True,
+        "gold_ids": [],
+        "split": "dev",
+        "qtype": "single",
+    }
+    assert any("at least one gold_id" in e for e in validate_question(r_single_zero, valid_ids))
+
+    r_single_two = {
+        "qid": "q0006",
+        "question": "Q?",
+        "answerable": True,
+        "gold_ids": ["fastapi/a::0", "pydantic/b::1"],
+        "split": "dev",
+        "qtype": "single",
+    }
+    assert any("exactly 1 gold_id" in e for e in validate_question(r_single_two, valid_ids))
+
+    r_single_ok = {
+        "qid": "q0007",
+        "question": "Q?",
+        "answerable": True,
+        "gold_ids": ["fastapi/a::0"],
+        "split": "dev",
+        "qtype": "single",
+    }
+    assert validate_question(r_single_ok, valid_ids) == []
+
+    # Paraphrase allows 1 or >=2 gold_ids; 0 fails
+    r_para_multi = {
+        "qid": "q0008",
+        "question": "Paraphrased multi-passage question?",
+        "answerable": True,
+        "gold_ids": ["fastapi/a::0", "pydantic/b::1"],
+        "split": "dev",
+        "qtype": "paraphrase",
+    }
+    assert validate_question(r_para_multi, valid_ids) == []
+
+    r_para_zero = {
+        "qid": "q0009",
+        "question": "Paraphrased question?",
+        "answerable": True,
+        "gold_ids": [],
+        "split": "dev",
+        "qtype": "paraphrase",
+    }
+    assert any("at least one gold_id" in e for e in validate_question(r_para_zero, valid_ids))
+
     # Invalid qtype
     r5 = {
-        "qid": "q0005",
+        "qid": "q0010",
         "question": "Q?",
         "answerable": True,
         "gold_ids": ["fastapi/a::0"],

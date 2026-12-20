@@ -188,7 +188,10 @@ def _step2_select_qtype(
 ) -> str | None:
     """Step 2: Select qtype."""
     output_fn("\n--- Step 2: Select Question Type ---")
-    output_fn("1) single   2) multi   3) paraphrase   4) unanswerable")
+    output_fn(
+        "1) single (1 gold)   2) multi (>=2 gold)   "
+        "3) paraphrase (>=1 gold; also for paraphrased multi-passage)   4) unanswerable (0 gold)"
+    )
     while True:
         raw = input_fn("qtype [1-4 or name, 'quit' to stop]: ").strip().lower()
         if raw in ("quit", "q"):

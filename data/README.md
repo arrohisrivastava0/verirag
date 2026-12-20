@@ -28,9 +28,10 @@ One JSON object per line. During annotation, `split` is `"unassigned"`:
 - `question`: Non-empty string written before inspecting passages.
 - `answerable`: Boolean (`true` or `false`).
 - `gold_ids`: List of valid unique passage IDs in `data/corpus.jsonl`.
-  - `answerable: false` requires `qtype: "unanswerable"` and `gold_ids: []`.
-  - `answerable: true` requires `qtype` in `{"single", "multi", "paraphrase"}` and `len(gold_ids) >= 1`.
-  - `qtype: "multi"` requires `len(gold_ids) >= 2`.
+  - `answerable: false` (`qtype: "unanswerable"`) requires `len(gold_ids) == 0` (`[]`).
+  - `qtype: "single"` requires `answerable: true` and `len(gold_ids) == 1`.
+  - `qtype: "multi"` requires `answerable: true` and `len(gold_ids) >= 2`.
+  - `qtype: "paraphrase"` requires `answerable: true` and `len(gold_ids) >= 1` (allows multiple passages; paraphrased multi-passage questions use `qtype: "paraphrase"`, so multi-passage statistics should also be calculated using `len(gold_ids) >= 2`).
 - `split`:
   - **Annotation validation mode (`require_final_split=False`):** Accepts `"unassigned"` (as well as `"dev"` / `"test"`).
   - **Final evaluation validation mode (`require_final_split=True`):** Requires `"dev"` or `"test"` and rejects `"unassigned"` before retrieval experiments.

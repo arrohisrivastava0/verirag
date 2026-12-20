@@ -9,14 +9,14 @@ Each line in `data/questions.jsonl` is a JSON object with:
 - `qid` (`str`): Unique identifier (e.g., `"q0001"`).
 - `question` (`str`): Natural-language technical question.
 - `answerable` (`bool`): `true` if supported by the frozen corpus, `false` otherwise.
-- `gold_ids` (`list[str]`): List of passage IDs from `data/corpus.jsonl` that together prove the answer (`[]` when `answerable` is `false`; `>= 1` when `true`; `>= 2` when `qtype` is `"multi"`).
+- `gold_ids` (`list[str]`): List of passage IDs from `data/corpus.jsonl` that together prove the answer (`[]` when `answerable` is `false`; exactly `1` when `qtype` is `"single"`; `>= 2` when `qtype` is `"multi"`; `>= 1` when `qtype` is `"paraphrase"`).
 - `split` (`str`): `"unassigned"` during annotation; assigned `"dev"` or `"test"` only once labeling is complete via the approved stratified split (rejected if still `"unassigned"` by final evaluation validation).
 - `qtype` (`str`): One of `"single"`, `"multi"`, `"paraphrase"`, or `"unanswerable"`.
 
 ## 2. Question Types (`qtype`)
 
 ### `single` (Single-passage)
-- Answerable completely from **one** passage in `data/corpus.jsonl` (`len(gold_ids) >= 1`, normally 1 primary passage).
+- Answerable completely from **exactly one** passage in `data/corpus.jsonl` (`len(gold_ids) == 1`).
 - Focuses on a concrete behavior, configuration rule, constraint, or API mechanism documented in FastAPI or Pydantic.
 
 ### `multi` (Multi-passage)
@@ -24,7 +24,8 @@ Each line in `data/questions.jsonl` is a JSON object with:
 - No single passage in `gold_ids` alone contains all information needed for a complete answer.
 
 ### `paraphrase` (Paraphrased)
-- Answerable from one or more passages (`len(gold_ids) >= 1`), **phrased in substantially different words and syntax** from the evidence passage(s).
+- Answerable from **one or more** passages (`len(gold_ids) >= 1`, including multiple passages), **phrased in substantially different words and syntax** from the evidence passage(s).
+- A paraphrased multi-passage question uses `qtype="paraphrase"` (with `len(gold_ids) >= 2`). Accordingly, multi-passage evaluation and dataset statistics should also be calculated using `len(gold_ids) >= 2` rather than filtering solely on `qtype == "multi"`.
 - Avoid repeating section headings, exact parameter definitions, or distinctive multi-word phrases from the passage; describe the problem, symptom, or goal in everyday developer language.
 
 ### `unanswerable` (Unanswerable)
