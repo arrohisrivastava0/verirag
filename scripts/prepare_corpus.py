@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
+import random
 import re
 import statistics
 from collections import defaultdict, deque
@@ -31,17 +33,40 @@ LANG_BY_EXT: dict[str, str] = {
 
 INCLUDE_BANG_RE = re.compile(r"\{!\s*>?\s*([^!\n]+?)\s*!\}")
 INCLUDE_STAR_RE = re.compile(r"\{\*\s*([^\*\n]+?)\s*\*\}")
-FENCE_RE = re.compile(r"(^```[^\n]*\n.*?^```[ \t]*$)", re.MULTILINE | re.DOTALL)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 ADMONITION_OPEN_RE = re.compile(r"^([ \t]*)///\s*([A-Za-z0-9_-]+)(?:\s*\|\s*(.+?))?\s*$")
 ADMONITION_CLOSE_RE = re.compile(r"^[ \t]*///\s*$")
 BANG_ADMONITION_RE = re.compile(r'^([ \t]*)(?:!!!|\?\?\?\+?)\s+([A-Za-z0-9_-]+)(?:\s+"(.+?)")?\s*$')
 MKDOCS_COLON_MACRO_RE = re.compile(r"^[ \t]*:::\s+\S+.*$")
+OPTIONS_LINE_RE = re.compile(r"^[ \t]*options:\s*$")
+FRONTMATTER_SINGLE_LINE_RE = re.compile(r"^[ \t]*---\s*(?:render_macros|include_yaml):.*?---\s*$")
+RENDER_OR_INCLUDE_YAML_RE = re.compile(r"^[ \t]*(?:render_macros|include_yaml)\s*:.*$")
 TAB_RE = re.compile(r'^([ \t]*)===\s+"(.+?)"\s*$')
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>\n]*>")
-MACRO_RE = re.compile(r"\{\{[^}]+\}\}")
+CONSOLE_TAG_RE = re.compile(r"</?(?:font|span|b|u)\b[^>]*>")
+MACRO_RE = re.compile(r"\{\{[^}]+\}\}|\{%-?.*?-?%\}", re.DOTALL)
+HR_LINE_RE = re.compile(r"^[ \t]*---+[ \t]*$")
 ATTR_LIST_RE = re.compile(r"\s*\{\s*[#.][^}\n]+\}")
+CODE_ANNOTATION_TRAIL_RE = re.compile(r"\s*#\s*\(\d+\)!\s*$")
+STANDALONE_ANNOTATION_RE = re.compile(r"(?<!\S)\(\d+\)!(?!\S)")
+ALNUM_WORD_RE = re.compile(r"[A-Za-z0-9]")
+FENCE_OPEN_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+
+
+def strip_yaml_frontmatter(text: str) -> str:
+    """Remove YAML front matter between leading '---' lines at top of page."""
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    if idx < len(lines) and lines[idx].strip() == "---":
+        end = idx + 1
+        while end < len(lines):
+            if lines[end].strip() == "---":
+                return "\n".join(lines[end + 1 :])
+            end += 1
+    return text
 
 
 def resolve_includes(text: str, raw_dir: Path) -> str:
@@ -73,55 +98,284 @@ def resolve_includes(text: str, raw_dir: Path) -> str:
     return text
 
 
+def _split_fences(text: str) -> list[tuple[bool, str]]:
+    """Split text into alternating (is_fence, block_text) pairs, handling indented fences."""
+    lines = text.splitlines()
+    blocks: list[tuple[bool, str]] = []
+    prose_buf: list[str] = []
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        m = FENCE_OPEN_RE.match(lines[i])
+        if not m:
+            prose_buf.append(lines[i])
+            i += 1
+            continue
+
+        open_indent, marker, info = m.groups()
+        fence_char = marker[0]
+        fence_len = len(marker)
+        close_re = re.compile(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
+
+        j = i + 1
+        found_close = False
+        while j < n:
+            if close_re.match(lines[j]):
+                found_close = True
+                break
+            j += 1
+
+        if not found_close:
+            prose_buf.append(lines[i])
+            i += 1
+            continue
+
+        if prose_buf:
+            blocks.append((False, "\n".join(prose_buf)))
+            prose_buf = []
+
+        # Strip brace attributes after language name on opening fence (e.g. ```python {title="..."})
+        clean_info = re.sub(r"\s*\{[^}]*\}\s*$", "", info).strip()
+        # Dedent body lines by up to len(open_indent)
+        indent_len = len(open_indent)
+        body_lines: list[str] = []
+        for raw_ln in lines[i + 1 : j]:
+            if indent_len > 0 and raw_ln.startswith(open_indent):
+                ln = raw_ln[indent_len:]
+            elif indent_len > 0:
+                stripped = len(raw_ln) - len(raw_ln.lstrip(" \t"))
+                ln = raw_ln[min(indent_len, stripped) :]
+            else:
+                ln = raw_ln
+
+            had_marker = bool(CODE_ANNOTATION_TRAIL_RE.search(ln))
+            ln = CODE_ANNOTATION_TRAIL_RE.sub("", ln)
+            if STANDALONE_ANNOTATION_RE.search(ln):
+                had_marker = True
+                ln = STANDALONE_ANNOTATION_RE.sub("", ln).rstrip()
+            if had_marker and not ln.strip():
+                continue
+
+            if clean_info == "console":
+                ln = html.unescape(CONSOLE_TAG_RE.sub("", ln))
+
+            body_lines.append(ln.rstrip())
+
+        while body_lines and not body_lines[0].strip():
+            body_lines.pop(0)
+        while body_lines and not body_lines[-1].strip():
+            body_lines.pop()
+
+        if body_lines:
+            fence_text = f"```{clean_info}\n" + "\n".join(body_lines) + "\n```"
+            blocks.append((True, fence_text))
+
+        i = j + 1
+
+    if prose_buf:
+        blocks.append((False, "\n".join(prose_buf)))
+
+    return blocks
+
+
+def _strip_markdown_links_and_xrefs(text: str) -> str:
+    """Convert [text][ref], [text][], [text](url), ![alt](url), and strip []() outside inline code."""
+    text = text.replace("![]()", "").replace("[]()", "")
+
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_code = False
+
+    def _read_bracket_span(start_idx: int) -> tuple[str, int] | None:
+        """Read balanced [...] allowing inline backticks inside."""
+        if start_idx >= n or text[start_idx] != "[":
+            return None
+        depth = 0
+        backtick = False
+        k = start_idx
+        while k < n:
+            ch = text[k]
+            if ch == "`":
+                backtick = not backtick
+            elif not backtick:
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        return text[start_idx + 1 : k], k + 1
+            elif ch == "\n":
+                # Keep spans within single line unless short
+                pass
+            if ch == "\n" and k + 1 < n and text[k + 1] == "\n":
+                return None
+            k += 1
+        return None
+
+    def _read_paren_span(start_idx: int) -> int | None:
+        if start_idx >= n or text[start_idx] != "(":
+            return None
+        depth = 0
+        k = start_idx
+        while k < n:
+            ch = text[k]
+            if ch == "\n" and k + 1 < n and text[k + 1] == "\n":
+                return None
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return k + 1
+            k += 1
+        return None
+
+    while i < n:
+        ch = text[i]
+        if ch == "`":
+            in_code = not in_code
+            out.append(ch)
+            i += 1
+            continue
+
+        if not in_code:
+            # Image ![alt](url) -> alt (or empty)
+            if ch == "!" and i + 1 < n and text[i + 1] == "[":
+                span = _read_bracket_span(i + 1)
+                if span is not None:
+                    alt_text, after_b = span
+                    if after_b < n and text[after_b] == "(":
+                        after_p = _read_paren_span(after_b)
+                        if after_p is not None:
+                            if alt_text.strip():
+                                out.append(alt_text.strip())
+                            i = after_p
+                            continue
+
+            # Link [text](url) or Cross-ref [text][ref] / [text][]
+            if ch == "[":
+                span = _read_bracket_span(i)
+                if span is not None:
+                    inner, after_b = span
+                    if after_b < n and text[after_b] == "[":
+                        ref_span = _read_bracket_span(after_b)
+                        if ref_span is not None:
+                            _, after_ref = ref_span
+                            out.append(_strip_markdown_links_and_xrefs(inner))
+                            i = after_ref
+                            continue
+                    elif after_b < n and text[after_b] == "(":
+                        after_p = _read_paren_span(after_b)
+                        if after_p is not None:
+                            out.append(_strip_markdown_links_and_xrefs(inner))
+                            i = after_p
+                            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
 def _clean_prose_segment(segment: str) -> str:
-    """Clean MkDocs admonitions, tabs, HTML, and macros outside code fences."""
+    """Clean mkdocstrings blocks, admonitions, tabs, HTML, macros, links, and entities."""
     segment = HTML_COMMENT_RE.sub("", segment)
     segment = MACRO_RE.sub("", segment)
     segment = ATTR_LIST_RE.sub("", segment)
 
+    raw_lines = segment.splitlines()
     cleaned_lines: list[str] = []
-    for line in segment.splitlines():
-        if ADMONITION_CLOSE_RE.match(line) or MKDOCS_COLON_MACRO_RE.match(line):
+    in_mkdocstrings = False
+
+    i = 0
+    while i < len(raw_lines):
+        line = raw_lines[i]
+
+        if FRONTMATTER_SINGLE_LINE_RE.match(line) or RENDER_OR_INCLUDE_YAML_RE.match(line):
+            i += 1
             continue
+
+        if MKDOCS_COLON_MACRO_RE.match(line) or OPTIONS_LINE_RE.match(line):
+            in_mkdocstrings = True
+            i += 1
+            continue
+
+        if in_mkdocstrings:
+            if not line.strip():
+                # Stay in mkdocstrings block only if next non-empty line is indented or 'options:'
+                k = i + 1
+                while k < len(raw_lines) and not raw_lines[k].strip():
+                    k += 1
+                if k < len(raw_lines) and (
+                    raw_lines[k].startswith((" ", "\t")) or OPTIONS_LINE_RE.match(raw_lines[k])
+                ):
+                    i += 1
+                    continue
+                in_mkdocstrings = False
+            elif line.startswith((" ", "\t")):
+                i += 1
+                continue
+            else:
+                in_mkdocstrings = False
+
+        if ADMONITION_CLOSE_RE.match(line) or HR_LINE_RE.match(line):
+            i += 1
+            continue
+
         admon_match = ADMONITION_OPEN_RE.match(line)
         if admon_match:
             indent, kind, title = admon_match.groups()
             label = title.strip() if title else kind.strip().capitalize()
             cleaned_lines.append(f"{indent}{label}:")
+            i += 1
             continue
+
         bang_admon = BANG_ADMONITION_RE.match(line)
         if bang_admon:
             indent, kind, title = bang_admon.groups()
             label = title.strip() if title else kind.strip().capitalize()
             cleaned_lines.append(f"{indent}{label}:")
+            i += 1
             continue
+
         tab_match = TAB_RE.match(line)
         if tab_match:
             indent, label = tab_match.groups()
             cleaned_lines.append(f"{indent}{label.strip()}:")
+            i += 1
             continue
+
         line = HTML_TAG_RE.sub("", line)
+        line = CODE_ANNOTATION_TRAIL_RE.sub("", line)
+        line = STANDALONE_ANNOTATION_RE.sub("", line)
         cleaned_lines.append(line)
+        i += 1
 
     text = "\n".join(cleaned_lines)
+    text = html.unescape(text).replace("\xa0", " ")
+    text = _strip_markdown_links_and_xrefs(text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text
 
 
 def clean_markdown(text: str, raw_dir: Path, keep_fenced_code_blocks: bool = True) -> str:
-    """Resolve includes and clean prose while preserving fenced code blocks."""
+    """Strip front matter, resolve includes, and clean prose while preserving code formatting."""
+    text = strip_yaml_frontmatter(text)
     text = resolve_includes(text, raw_dir)
-    parts = FENCE_RE.split(text)
+    blocks = _split_fences(text)
     out: list[str] = []
-    for part in parts:
-        if not part:
-            continue
-        if FENCE_RE.fullmatch(part):
+    for is_fence, part in blocks:
+        if is_fence:
             if keep_fenced_code_blocks:
                 out.append(part)
         else:
-            out.append(_clean_prose_segment(part))
-    joined = "\n".join(out)
+            cleaned = _clean_prose_segment(part)
+            if cleaned.strip():
+                out.append(cleaned)
+    joined = "\n\n".join(out)
     return re.sub(r"\n{3,}", "\n\n", joined).strip()
 
 
@@ -180,6 +434,18 @@ def _word_count(text: str) -> int:
     return len(text.split())
 
 
+def _real_content_word_count(text: str) -> int:
+    """Count whitespace tokens with alphanumeric content, excluding fence markers."""
+    count = 0
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            continue
+        for tok in line.split():
+            if ALNUM_WORD_RE.search(tok):
+                count += 1
+    return count
+
+
 def _chunk_prose_words(text: str, max_words: int, overlap_words: int) -> list[str]:
     words = text.split()
     if not words:
@@ -199,8 +465,21 @@ def _chunk_prose_words(text: str, max_words: int, overlap_words: int) -> list[st
     return chunks
 
 
+def _is_toplevel_statement_start(line: str) -> bool:
+    s = line.strip()
+    if not s:
+        return False
+    if line.startswith((" ", "\t")):
+        return False
+    if s[0] in (")", "]", "}", "."):
+        return False
+    if re.match(r"^(?:elif|else|except|finally)\b", s):
+        return False
+    return True
+
+
 def _chunk_code_block_by_lines(fence_block: str, max_words: int, overlap_words: int) -> list[str]:
-    """Split a large fenced code block by complete lines, preserving indentation."""
+    """Split an oversized fenced code block at blank lines or top-level statements."""
     lines = fence_block.splitlines()
     if len(lines) < 2:
         return _chunk_prose_words(fence_block, max_words, overlap_words)
@@ -222,6 +501,7 @@ def _chunk_code_block_by_lines(fence_block: str, max_words: int, overlap_words: 
     while start < n:
         end = start
         cur_words = 0
+        last_blank_boundary = -1
         last_stmt_boundary = -1
 
         while end < n:
@@ -230,18 +510,30 @@ def _chunk_code_block_by_lines(fence_block: str, max_words: int, overlap_words: 
                 break
             cur_words += lw
             end += 1
-            if end < n and (not code_lines[end].strip() or not code_lines[end].startswith((" ", "\t"))):
-                last_stmt_boundary = end
+            if end < n:
+                if not code_lines[end].strip():
+                    last_blank_boundary = end + 1
+                elif _is_toplevel_statement_start(code_lines[end]):
+                    last_stmt_boundary = end
 
-        if end < n and last_stmt_boundary > start and cur_words > budget // 2:
-            end = last_stmt_boundary
+        if end < n:
+            if last_blank_boundary > start:
+                end = last_blank_boundary
+            elif last_stmt_boundary > start:
+                end = last_stmt_boundary
 
-        slice_lines = code_lines[start:end]
-        if len(slice_lines) == 1 and _word_count(slice_lines[0]) > budget:
-            for sub in _chunk_prose_words(slice_lines[0], budget, min(overlap_words, budget // 2)):
-                chunks.append(f"{open_fence}\n{sub}\n{close_fence}")
-        else:
-            chunks.append(f"{open_fence}\n" + "\n".join(slice_lines) + f"\n{close_fence}")
+        slice_lines = list(code_lines[start:end])
+        while slice_lines and not slice_lines[0].strip():
+            slice_lines.pop(0)
+        while slice_lines and not slice_lines[-1].strip():
+            slice_lines.pop()
+
+        if slice_lines:
+            if len(slice_lines) == 1 and _word_count(slice_lines[0]) > budget:
+                for sub in _chunk_prose_words(slice_lines[0], budget, min(overlap_words, budget // 2)):
+                    chunks.append(f"{open_fence}\n{sub}\n{close_fence}")
+            else:
+                chunks.append(f"{open_fence}\n" + "\n".join(slice_lines) + f"\n{close_fence}")
 
         if end >= n:
             break
@@ -255,6 +547,9 @@ def _chunk_code_block_by_lines(fence_block: str, max_words: int, overlap_words: 
                 break
             ov_words += w
             next_start = cand
+        # Prefer starting the next overlap window at a clean blank-line or statement start if close
+        while next_start < end and not code_lines[next_start].strip():
+            next_start += 1
         start = next_start if next_start < end else end
 
     return chunks
@@ -262,12 +557,11 @@ def _chunk_code_block_by_lines(fence_block: str, max_words: int, overlap_words: 
 
 def chunk_section(section_body: str, max_words: int, overlap_words: int) -> list[str]:
     """Chunk a section into <=max_words pieces, preserving code block formatting."""
-    parts = FENCE_RE.split(section_body)
+    blocks = _split_fences(section_body)
     atomic_blocks: list[tuple[bool, str]] = []
-    for part in parts:
+    for is_code, part in blocks:
         if not part or not part.strip():
             continue
-        is_code = bool(FENCE_RE.fullmatch(part))
         if is_code:
             atomic_blocks.append((True, part.strip("\n")))
         else:
@@ -428,6 +722,7 @@ def build_corpus(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str
     per_source_short: dict[str, int] = defaultdict(int)
     per_source_pages: dict[str, int] = defaultdict(int)
     merged_small_count = 0
+    dropped_under_3_words = 0
 
     for src in config["sources"]:
         source_name = src["name"]
@@ -467,7 +762,8 @@ def build_corpus(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str
                 merged_small_count += merged_here
 
                 for chunk_text in merged_chunks:
-                    if not chunk_text.strip():
+                    if _real_content_word_count(chunk_text) < 3:
+                        dropped_under_3_words += 1
                         continue
                     wc = _word_count(chunk_text)
                     is_short = wc < 20
@@ -506,6 +802,7 @@ def build_corpus(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str
         "per_source_chunks": dict(per_source_chunks),
         "per_source_short_under_20": dict(per_source_short),
         "merged_small_chunks": merged_small_count,
+        "dropped_under_3_words": dropped_under_3_words,
         "p10": _percentile(word_counts, 10),
         "p50": _percentile(word_counts, 50),
         "p90": _percentile(word_counts, 90),
@@ -520,6 +817,7 @@ def build_corpus(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str
 def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare multi-source VeriRAG corpus.")
     parser.add_argument("--config", default="configs/chunking.yaml", help="Path to chunking YAML config.")
+    parser.add_argument("--report-samples", action="store_true", help="Print full verification report.")
     args = parser.parse_args()
 
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
@@ -542,14 +840,29 @@ def main() -> None:
         print(f"{k}: {v}")
     print(f"corpus_sha256: {sha256}")
 
-    by_size = sorted(passages, key=lambda p: (_word_count(p["text"]), p["id"]))
-    print("\n=== 5 Smallest Chunks ===")
-    for p in by_size[:5]:
-        print(f"\n[id={p['id']} | words={_word_count(p['text'])}] title={p['title']}\n{p['text']}")
+    if args.report_samples:
+        by_size = sorted(passages, key=lambda p: (_word_count(p["text"]), p["id"]))
+        print("\n=== 10 Smallest Chunks ===")
+        for idx, p in enumerate(by_size[:10], 1):
+            print(f"\n--- Smallest {idx} | id={p['id']} | words={_word_count(p['text'])} ---")
+            print(f"title: {p['title']}")
+            print(p["text"])
 
-    print("\n=== 5 Largest Chunks ===")
-    for p in by_size[-5:]:
-        print(f"\n[id={p['id']} | words={_word_count(p['text'])}] title={p['title']}\n{p['text']}")
+        rng = random.Random(int(config.get("seed", 42)))
+        code_passages = [p for p in passages if "```" in p["text"]]
+        prose_passages = [p for p in passages if "```" not in p["text"]]
+
+        print(f"\n=== 10 Random Code Chunks (pool={len(code_passages)}, seed={config.get('seed', 42)}) ===")
+        for idx, p in enumerate(rng.sample(code_passages, min(10, len(code_passages))), 1):
+            print(f"\n--- Code {idx} | id={p['id']} | words={_word_count(p['text'])} ---")
+            print(f"title: {p['title']}")
+            print(p["text"])
+
+        print(f"\n=== 10 Random Prose Chunks (pool={len(prose_passages)}, seed={config.get('seed', 42)}) ===")
+        for idx, p in enumerate(rng.sample(prose_passages, min(10, len(prose_passages))), 1):
+            print(f"\n--- Prose {idx} | id={p['id']} | words={_word_count(p['text'])} ---")
+            print(f"title: {p['title']}")
+            print(p["text"])
 
 
 if __name__ == "__main__":

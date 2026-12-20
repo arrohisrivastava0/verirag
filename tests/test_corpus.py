@@ -75,3 +75,24 @@ def test_corpus_sha256_matches_docs() -> None:
     assert actual_sha256 == recorded_sha256, (
         f"data/corpus.jsonl SHA-256 mismatch: expected {recorded_sha256}, got {actual_sha256}"
     )
+
+
+def test_no_forbidden_patterns(corpus_passages: list[dict]) -> None:
+    forbidden = [
+        "&mdash;",
+        "&amp;",
+        "render_macros",
+        "include_yaml",
+        "show_root_heading",
+        "[]()",
+        "# (1)!",
+    ]
+    fence_re = re.compile(r"```.*?```", re.DOTALL)
+    inline_code_re = re.compile(r"`[^`\n]+`")
+    for p in corpus_passages:
+        text = p["text"]
+        for pat in forbidden:
+            assert pat not in text, f"Forbidden pattern {pat!r} found in {p['id']}"
+        no_fence = fence_re.sub("", text)
+        no_inline = inline_code_re.sub("CODE", no_fence)
+        assert "][" not in no_inline, f"Cross-ref pattern '][' found in {p['id']}"

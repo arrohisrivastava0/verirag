@@ -1,7 +1,7 @@
 # Corpus Provenance
 
 - **Date Downloaded:** `2026-12-20`
-- **Corpus SHA-256 (`data/corpus.jsonl`):** `264eec8c9d02aa653c1b2d3ba2848ada6b16ae032ae7b9bda68321c78fca6f5d`
+- **Corpus SHA-256 (`data/corpus.jsonl`):** `0b8094ec65c3cfcbba12abd3d6d3affa88b99bc0c3525372c516f9006ed6a469`
 
 ## Source 1: FastAPI English Documentation
 
