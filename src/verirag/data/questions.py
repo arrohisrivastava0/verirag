@@ -124,8 +124,6 @@ def validate_question(
                 errors.append("answerable question (answerable=true) cannot have qtype='unanswerable'")
             if len(gold_ids) == 0:
                 errors.append("answerable question (answerable=true) must have at least one gold_id")
-            if qtype == "single" and len(gold_ids) != 1:
-                errors.append("single-passage question (qtype='single') must have exactly 1 gold_id")
             if qtype == "multi" and len(gold_ids) < 2:
                 errors.append("multi-passage question (qtype='multi') must have at least 2 gold_ids")
 

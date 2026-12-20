@@ -212,7 +212,7 @@ def test_qtype_and_answerable_consistency() -> None:
     }
     assert any("at least 2 gold_ids" in e for e in validate_question(r4, valid_ids))
 
-    # Single with 0 or 2 gold_ids must fail; 1 gold_id must pass
+    # Single with 0 gold_ids fails; 1 or >=2 (alternative) gold_ids passes
     r_single_zero = {
         "qid": "q0005",
         "question": "Q?",
@@ -231,7 +231,7 @@ def test_qtype_and_answerable_consistency() -> None:
         "split": "dev",
         "qtype": "single",
     }
-    assert any("exactly 1 gold_id" in e for e in validate_question(r_single_two, valid_ids))
+    assert validate_question(r_single_two, valid_ids) == []
 
     r_single_ok = {
         "qid": "q0007",
