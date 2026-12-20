@@ -338,6 +338,7 @@ def test_cli_question_first_multi_gold_resume_and_flags(tmp_path: Path) -> None:
     assert q2["answerable"] is True
     assert q2["gold_ids"] == ["pydantic/concepts/config::4", "pydantic/concepts/models::1"]
     assert q2["split"] == "unassigned"
+    assert q2["origin"] == "human"
 
     joined = "\n".join(outputs)
     # Draft saved before any corpus search/display
@@ -392,6 +393,7 @@ def test_cli_resumes_unfinished_draft_and_requires_candidate_verification(tmp_pa
     assert qs[0]["answerable"] is False
     assert qs[0]["qtype"] == "unanswerable"
     assert qs[0]["gold_ids"] == []
+    assert qs[0]["origin"] == "llm_draft_human_verified"
 
 
 def test_real_questions_file_if_present(real_corpus_ids: set[str]) -> None:

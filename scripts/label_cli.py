@@ -1,12 +1,21 @@
-"""Interactive question-first annotation CLI for VeriRAG.
+"""Interactive question-first annotation and candidate-review CLI for VeriRAG.
 
-Workflow enforced for every question:
-1. Enter (or verify a suggested candidate) and save the question BEFORE seeing any passage.
-2. Select qtype (single, multi, paraphrase, unanswerable).
-3. Search and inspect corpus passages (displaying source, short, and in_cluster flags)
-   and select zero, one, or multiple gold passage IDs.
-4. Mark whether the question is answerable (y/n) and validate consistency.
-5. Append the finalized annotation to data/questions.jsonl.
+Modes:
+- default (manual):
+  1. Enter (or verify a suggested question) and save draft BEFORE seeing any passage.
+  2. Select qtype (single, multi, paraphrase, unanswerable).
+  3. Search and inspect corpus passages (displaying source, short, and in_cluster flags)
+     and select zero, one, or multiple gold passage IDs.
+  4. Mark whether the question is answerable (y/n) and validate consistency.
+  5. Append finalized annotation to data/questions.jsonl with origin="human"
+     (or "llm_draft_human_verified" if sourced from --candidates).
+
+- review (`--mode review` or `review`):
+  Displays each pending candidate from data/candidates.jsonl along with its
+  suggested gold passage(s) (for answerable) or top-3 keyword hits (for
+  unanswerable). Allows accepting, editing question/gold IDs/qtype, or rejecting.
+  Accepted items append to data/questions.jsonl with
+  origin="llm_draft_human_verified".
 """
 
 from __future__ import annotations
@@ -40,22 +49,22 @@ QTYPE_MENU = {
 }
 
 
-def _load_drafts(drafts_path: Path) -> list[dict[str, Any]]:
-    if not drafts_path.is_file():
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
         return []
-    drafts: list[dict[str, Any]] = []
-    with drafts_path.open("r", encoding="utf-8") as f:
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if line:
-                drafts.append(json.loads(line))
-    return drafts
+                rows.append(json.loads(line))
+    return rows
 
 
-def _write_drafts(drafts_path: Path, drafts: list[dict[str, Any]]) -> None:
-    drafts_path.parent.mkdir(parents=True, exist_ok=True)
-    with drafts_path.open("w", encoding="utf-8") as f:
-        for item in drafts:
+def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for item in rows:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
 
@@ -124,9 +133,8 @@ def _step1_obtain_and_save_question(
     candidate_cursor: list[int],
     input_fn: Callable[[str], str],
     output_fn: Callable[[str], None],
-) -> tuple[str, str] | None:
+) -> tuple[str, str, str] | None:
     """Step 1: Obtain question (from unfinished draft, candidate queue, or fresh input) and save draft."""
-    # Check unfinished drafts first
     pending = [d for d in drafts if d.get("status") == "draft"]
     if pending:
         d = pending[0]
@@ -136,11 +144,11 @@ def _step1_obtain_and_save_question(
             return None
         if choice == "drop":
             drafts.remove(d)
-            _write_drafts(drafts_path, drafts)
+            _write_jsonl(drafts_path, drafts)
         elif choice in ("", "y", "yes"):
-            return d["qid"], d["question"]
+            return d["qid"], d["question"], str(d.get("origin", "human"))
 
-    # Optional candidate verification queue (question text ONLY; never auto-approved or showing gold/passages)
+    origin = "human"
     while candidate_cursor[0] < len(candidate_iter):
         cand = candidate_iter[candidate_cursor[0]]
         candidate_cursor[0] += 1
@@ -156,6 +164,7 @@ def _step1_obtain_and_save_question(
             continue
         if action == "a":
             question_text = cand_q
+            origin = "llm_draft_human_verified"
             break
         if action == "e":
             edited = input_fn("Enter edited question: ").strip()
@@ -163,9 +172,11 @@ def _step1_obtain_and_save_question(
                 output_fn("Empty question; skipping.")
                 continue
             question_text = edited
+            origin = "llm_draft_human_verified"
             break
         if action == "m":
             question_text = input_fn("Enter question (before viewing passages): ").strip()
+            origin = "human"
             break
     else:
         output_fn(f"\n--- Step 1: Enter Question ({qid}) BEFORE Viewing Passages ---")
@@ -174,12 +185,11 @@ def _step1_obtain_and_save_question(
     if not question_text or question_text.lower() in ("quit", "q"):
         return None
 
-    # Save draft immediately before corpus inspection
-    draft_entry = {"qid": qid, "question": question_text, "status": "draft"}
+    draft_entry = {"qid": qid, "question": question_text, "origin": origin, "status": "draft"}
     drafts.append(draft_entry)
-    _write_drafts(drafts_path, drafts)
+    _write_jsonl(drafts_path, drafts)
     output_fn(f"Saved draft question {qid} to {drafts_path} (blind to passages).")
-    return qid, question_text
+    return qid, question_text, origin
 
 
 def _step2_select_qtype(
@@ -208,14 +218,15 @@ def _step3_select_gold_ids(
     dup_clusters: dict[str, str],
     input_fn: Callable[[str], str],
     output_fn: Callable[[str], None],
+    initial_gold_ids: list[str] | None = None,
 ) -> list[str] | None:
     """Step 3: Inspect corpus passages (showing source, short, in_cluster) and pick gold_ids."""
     output_fn("\n--- Step 3: Inspect Corpus & Select Gold Passage IDs ---")
     output_fn(
         "Commands: search <query> | src:fastapi <q> | src:pydantic <q> | "
-        "v <num|id> | c <id> (cluster) | add <num|id,...> | rm <id> | gold | n (next page) | done | quit"
+        "v <num|id> | c <id> (cluster) | add <num|id,...> | rm <id> | clear | gold | n | p | done | quit"
     )
-    gold_ids: list[str] = []
+    gold_ids: list[str] = list(initial_gold_ids or [])
     last_results: list[dict[str, Any]] = []
     page = 0
     page_size = 5
@@ -254,6 +265,10 @@ def _step3_select_gold_ids(
             return None
         if low == "done":
             return gold_ids
+        if low == "clear":
+            gold_ids.clear()
+            output_fn("Cleared all selected gold_ids.")
+            continue
         if low == "gold":
             output_fn(f"Selected gold_ids ({len(gold_ids)}): {gold_ids}")
             continue
@@ -352,9 +367,9 @@ def run_labeling_session(
 
     existing = load_questions(questions_path)
     _summarize_existing(existing, output_fn)
-    drafts = _load_drafts(drafts_path)
+    drafts = _load_jsonl(drafts_path)
 
-    candidates = load_questions(candidates_path) if candidates_path and candidates_path.is_file() else []
+    candidates = _load_jsonl(candidates_path) if candidates_path and candidates_path.is_file() else []
     existing_qs = {q["question"] for q in existing}
     candidates = [c for c in candidates if c.get("question") not in existing_qs]
     candidate_cursor = [0]
@@ -373,7 +388,7 @@ def run_labeling_session(
         )
         if step1 is None:
             break
-        qid, question_text = step1
+        qid, question_text, origin = step1
 
         while True:
             qtype = _step2_select_qtype(input_fn=input_fn, output_fn=output_fn)
@@ -402,6 +417,7 @@ def run_labeling_session(
                 "gold_ids": gold_ids,
                 "split": PRE_SPLIT_VALUE,
                 "qtype": qtype,
+                "origin": origin,
             }
             errors = validate_question(
                 record,
@@ -417,11 +433,10 @@ def run_labeling_session(
             if retry not in ("", "y", "yes"):
                 return saved_count
 
-        # Step 5: Save finalized annotation
         append_question(questions_path, record)
         existing.append(record)
         drafts = [d for d in drafts if d.get("qid") != qid]
-        _write_drafts(drafts_path, drafts)
+        _write_jsonl(drafts_path, drafts)
         saved_count += 1
         output_fn(f"Saved annotation {qid} -> {questions_path}")
 
@@ -432,23 +447,206 @@ def run_labeling_session(
     return saved_count
 
 
+def _display_candidate_for_review(
+    cand: dict[str, Any],
+    question_text: str,
+    qtype: str,
+    gold_ids: list[str],
+    answerable: bool,
+    by_id: dict[str, dict[str, Any]],
+    output_fn: Callable[[str], None],
+) -> None:
+    output_fn(f"\n=== Candidate {cand['candidate_id']} ===")
+    output_fn(f"Question:   {question_text}")
+    output_fn(f"qtype:      {qtype} | answerable={answerable}")
+    output_fn(f"gold_ids:   {gold_ids}")
+    if gold_ids:
+        output_fn("--- Suggested Gold Passage(s) ---")
+        for gid in gold_ids:
+            if gid in by_id:
+                output_fn(format_passage_full(by_id[gid]))
+            else:
+                output_fn(f"[Unknown passage ID: {gid}]")
+    elif cand.get("source_passage_text"):
+        output_fn(f"--- Source Passage Text ---\n{cand['source_passage_text']}")
+
+    hits = cand.get("keyword_hits") or []
+    if qtype == "unanswerable" or hits:
+        output_fn("--- Top Keyword Hits in Corpus ---")
+        if not hits:
+            output_fn("  (no keyword hits)")
+        for idx, hit in enumerate(hits, 1):
+            hid = hit["id"]
+            if hid in by_id:
+                output_fn(format_passage_summary(by_id[hid], index=idx) + f" [score={hit.get('score')}]")
+            else:
+                output_fn(f"[{idx}] {hid} (score={hit.get('score')}) - {hit.get('title')}")
+
+
+def run_review_session(
+    corpus_path: Path,
+    questions_path: Path,
+    candidates_path: Path,
+    dup_clusters_path: Path | None = None,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> dict[str, int]:
+    """Review pending LLM candidates and write verified ones to data/questions.jsonl."""
+    passages, by_id = load_corpus(corpus_path)
+    valid_ids = set(by_id.keys())
+    dup_clusters = (
+        load_dup_clusters(dup_clusters_path)
+        if dup_clusters_path is not None and dup_clusters_path.is_file()
+        else {}
+    )
+    clusters_by_cid = cluster_members(dup_clusters)
+
+    existing = load_questions(questions_path)
+    _summarize_existing(existing, output_fn)
+
+    candidates = _load_jsonl(candidates_path)
+    pending_count = sum(1 for c in candidates if c.get("status", "pending") == "pending")
+    output_fn(f"Loaded {len(candidates)} candidates ({pending_count} pending) from {candidates_path}.")
+
+    counts = {"accepted": 0, "rejected": 0, "skipped": 0}
+    for cand in candidates:
+        if cand.get("status", "pending") != "pending":
+            continue
+
+        question_text = str(cand.get("question", "")).strip()
+        qtype = str(cand.get("suggested_qtype", "single"))
+        gold_ids = list(cand.get("suggested_gold_ids", []))
+        answerable = qtype != "unanswerable"
+
+        while True:
+            _display_candidate_for_review(
+                cand=cand,
+                question_text=question_text,
+                qtype=qtype,
+                gold_ids=gold_ids,
+                answerable=answerable,
+                by_id=by_id,
+                output_fn=output_fn,
+            )
+            action = input_fn(
+                "[a]ccept / [q]edit question / [g]old IDs / [t]ype / [r]eject / [s]kip / [x]it: "
+            ).strip().lower()
+
+            if action == "x":
+                _write_jsonl(candidates_path, candidates)
+                return counts
+            if action == "s":
+                counts["skipped"] += 1
+                break
+            if action == "r":
+                cand["status"] = "rejected"
+                _write_jsonl(candidates_path, candidates)
+                counts["rejected"] += 1
+                output_fn(f"Rejected {cand['candidate_id']}.")
+                break
+            if action == "q":
+                new_q = input_fn("New question text: ").strip()
+                if new_q:
+                    question_text = new_q
+                continue
+            if action == "t":
+                new_qt = _step2_select_qtype(input_fn=input_fn, output_fn=output_fn)
+                if new_qt is not None:
+                    qtype = new_qt
+                    answerable = qtype != "unanswerable"
+                    if not answerable:
+                        gold_ids = []
+                continue
+            if action == "g":
+                edited_gold = _step3_select_gold_ids(
+                    passages=passages,
+                    by_id=by_id,
+                    clusters_by_cid=clusters_by_cid,
+                    dup_clusters=dup_clusters,
+                    input_fn=input_fn,
+                    output_fn=output_fn,
+                    initial_gold_ids=gold_ids,
+                )
+                if edited_gold is not None:
+                    gold_ids = edited_gold
+                continue
+            if action == "a":
+                qid = next_qid(existing)
+                record = {
+                    "qid": qid,
+                    "question": question_text,
+                    "answerable": answerable,
+                    "gold_ids": gold_ids,
+                    "split": PRE_SPLIT_VALUE,
+                    "qtype": qtype,
+                    "origin": "llm_draft_human_verified",
+                }
+                errors = validate_question(
+                    record,
+                    valid_passage_ids=valid_ids,
+                    require_final_split=False,
+                )
+                if errors:
+                    output_fn("Cannot accept yet — validation errors:")
+                    for err in errors:
+                        output_fn(f"  - {err}")
+                    continue
+
+                append_question(questions_path, record)
+                existing.append(record)
+                cand["status"] = "accepted"
+                cand["accepted_qid"] = qid
+                _write_jsonl(candidates_path, candidates)
+                counts["accepted"] += 1
+                output_fn(f"Accepted {cand['candidate_id']} -> {qid} in {questions_path}")
+                break
+
+            output_fn(f"Unknown command {action!r}.")
+
+    _write_jsonl(candidates_path, candidates)
+    return counts
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Question-first interactive labeling CLI for VeriRAG.")
+    parser = argparse.ArgumentParser(description="Question-first labeling & candidate review CLI.")
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default=None,
+        choices=["label", "review"],
+        help="Optional mode ('label' or 'review').",
+    )
+    parser.add_argument("--mode", default=None, choices=["label", "review"], help="CLI mode.")
     parser.add_argument("--corpus", default="data/corpus.jsonl", help="Path to corpus.jsonl.")
     parser.add_argument("--questions", default="data/questions.jsonl", help="Output questions.jsonl path.")
     parser.add_argument("--drafts", default="data/question_drafts.jsonl", help="Draft questions path.")
     parser.add_argument("--dup-clusters", default="data/dup_clusters.json", help="Duplicate clusters JSON.")
-    parser.add_argument("--candidates", default=None, help="Optional candidate questions JSONL to verify.")
+    parser.add_argument(
+        "--candidates",
+        default=None,
+        help="Candidates JSONL path (defaults to data/candidates.jsonl in review mode).",
+    )
     args = parser.parse_args()
 
-    saved = run_labeling_session(
-        corpus_path=Path(args.corpus),
-        questions_path=Path(args.questions),
-        drafts_path=Path(args.drafts),
-        dup_clusters_path=Path(args.dup_clusters),
-        candidates_path=Path(args.candidates) if args.candidates else None,
-    )
-    print(f"Session complete. Saved {saved} new annotations.")
+    mode = args.mode or args.command or "label"
+    if mode == "review":
+        cand_path = Path(args.candidates or "data/candidates.jsonl")
+        counts = run_review_session(
+            corpus_path=Path(args.corpus),
+            questions_path=Path(args.questions),
+            candidates_path=cand_path,
+            dup_clusters_path=Path(args.dup_clusters),
+        )
+        print(f"Review complete: {counts}")
+    else:
+        saved = run_labeling_session(
+            corpus_path=Path(args.corpus),
+            questions_path=Path(args.questions),
+            drafts_path=Path(args.drafts),
+            dup_clusters_path=Path(args.dup_clusters),
+            candidates_path=Path(args.candidates) if args.candidates else None,
+        )
+        print(f"Session complete. Saved {saved} new annotations.")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ from typing import Any
 
 VALID_QTYPES: tuple[str, ...] = ("single", "multi", "paraphrase", "unanswerable")
 VALID_SPLITS: tuple[str, ...] = ("dev", "test")
+VALID_ORIGINS: tuple[str, ...] = ("human", "llm_draft_human_verified")
 PRE_SPLIT_VALUE = "unassigned"
 REQUIRED_FIELDS: tuple[str, ...] = (
     "qid",
@@ -101,6 +102,9 @@ def validate_question(
     allowed_splits = VALID_SPLITS if require_final_split else (*VALID_SPLITS, PRE_SPLIT_VALUE)
     if split not in allowed_splits:
         errors.append(f"split must be one of {allowed_splits}, got {split!r}")
+
+    if "origin" in record and record["origin"] not in VALID_ORIGINS:
+        errors.append(f"origin must be one of {VALID_ORIGINS}, got {record['origin']!r}")
 
     gold_ids = record["gold_ids"]
     if not isinstance(gold_ids, list) or not all(isinstance(g, str) and g.strip() for g in gold_ids):

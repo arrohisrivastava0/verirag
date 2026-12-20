@@ -37,6 +37,7 @@ def compute_label_stats(
     answerable_counts: Counter[str] = Counter({"true": 0, "false": 0})
     source_counts: Counter[str] = Counter()
     split_counts: Counter[str] = Counter()
+    origin_counts: Counter[str] = Counter()
 
     in_cluster_questions = 0
     short_gold_questions = 0
@@ -49,6 +50,8 @@ def compute_label_stats(
         answerable_counts[ans_key] += 1
 
         split_counts[str(q.get("split", ""))] += 1
+        if "origin" in q:
+            origin_counts[str(q["origin"])] += 1
         source_counts[_question_source(q, by_id)] += 1
 
         gold_ids = q.get("gold_ids", [])
@@ -73,6 +76,7 @@ def compute_label_stats(
         "answerable": dict(answerable_counts),
         "source": dict(sorted(source_counts.items())),
         "split": dict(sorted(split_counts.items())),
+        "origin": dict(sorted(origin_counts.items())),
         "questions_with_in_cluster_gold": in_cluster_questions,
         "questions_with_short_gold": short_gold_questions,
         "paraphrase_share_of_answerable": round(para_share, 4),
@@ -88,6 +92,7 @@ def format_label_stats(stats: dict[str, Any]) -> str:
         f"By answerable:   {stats['answerable']}",
         f"By source:       {stats['source']}",
         f"By split:        {stats['split']}",
+        f"By origin:       {stats['origin']}",
         f"Gold in cluster: {stats['questions_with_in_cluster_gold']}",
         f"Gold is short:   {stats['questions_with_short_gold']}",
         f"Paraphrase % (of answerable): {stats['paraphrase_share_of_answerable'] * 100:.1f}%",

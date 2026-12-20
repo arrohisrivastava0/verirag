@@ -15,6 +15,7 @@ Each line in `data/questions.jsonl` is a JSON object with:
   - For `unanswerable`: `gold_ids` is `[]` (none).
 - `split` (`str`): `"unassigned"` during annotation; assigned `"dev"` or `"test"` only once labeling is complete via `scripts/assign_split.py` (rejected if still `"unassigned"` by final evaluation validation).
 - `qtype` (`str`): One of `"single"`, `"multi"`, `"paraphrase"`, or `"unanswerable"`.
+- `origin` (`str`, optional in legacy fixtures, always set by `scripts/label_cli.py`): `"human"` for questions written manually, or `"llm_draft_human_verified"` for candidates reviewed and accepted via `scripts/label_cli.py review`.
 
 ## 2. Question Types (`qtype`)
 

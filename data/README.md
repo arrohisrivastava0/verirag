@@ -18,7 +18,8 @@ One JSON object per line. During annotation, `split` is `"unassigned"`:
   "answerable": true,
   "gold_ids": ["pydantic/concepts/config::4"],
   "split": "unassigned",
-  "qtype": "paraphrase"
+  "qtype": "paraphrase",
+  "origin": "human"
 }
 ```
 
