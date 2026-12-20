@@ -2,7 +2,8 @@
 __pycache__/
 *.pyc
 .env
-data/
+/data/
+*.egg-info/
 *.sqlite
 .ipynb_checkpoints/
 .pytest_cache/
