@@ -1,0 +1,19 @@
+# Frozen chunking configuration for Phase 1 corpus preparation.
+# Do not modify once evaluation labeling begins.
+
+corpus:
+  repo_url: "https://github.com/tiangolo/fastapi"
+  tag: "0.168.3"
+  commit_hash: "be154114d8e42cb8700f6da5e674581ee45acca0"
+  raw_dir: "data/raw"
+  docs_dir: "data/raw/docs/en/docs"
+  output_path: "data/corpus.jsonl"
+
+chunking:
+  split_by_headings: true
+  max_words: 180
+  overlap_words: 30
+  keep_fenced_code_blocks: true
+  drop_empty_pages: true
+
+seed: 42
