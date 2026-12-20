@@ -177,6 +177,7 @@ On every push, GitHub Actions runs the tests, scores the cached result files, an
 ## Limitations
 
 - Single corpus and a [N]-question evaluation set; results may not transfer to other domains.
+- 10,000 bootstrap resamples do not compensate for a small test sample; subgroup confidence intervals (particularly for multi-passage questions) may be wide.
 - Questions were written by one annotator, so there is no inter-annotator agreement estimate.
 - The entailment verifier can accept paraphrases that subtly change meaning; measured false-accept rate: [..]%.
 - Generation depends on a hosted model whose behavior can change over time.
