@@ -1,13 +1,15 @@
 """Prepare the FastAPI English documentation corpus for VeriRAG.
 
 Reads raw Markdown files and referenced docs_src snippets, cleans MkDocs
-syntax/HTML/macros, splits by headings and word windows, and writes
-data/corpus.jsonl alongside summary statistics.
+syntax/HTML/macros, preserves line breaks and indentation inside fenced code
+blocks, splits by headings and word/line windows, merges small chunks within
+each section, and writes data/corpus.jsonl alongside summary statistics.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import re
@@ -172,8 +174,12 @@ def split_by_headings(text: str, fallback_page_title: str) -> list[tuple[str, st
     return sections
 
 
-def chunk_words(text: str, max_words: int, overlap_words: int) -> list[str]:
-    """Split text into overlapping word windows of at most max_words."""
+def _word_count(text: str) -> int:
+    return len(text.split())
+
+
+def _chunk_prose_words(text: str, max_words: int, overlap_words: int) -> list[str]:
+    """Whitespace-normalize prose and split into overlapping word windows."""
     words = text.split()
     if not words:
         return []
@@ -190,6 +196,147 @@ def chunk_words(text: str, max_words: int, overlap_words: int) -> list[str]:
             break
         start += step
     return chunks
+
+
+def _chunk_code_block_by_lines(fence_block: str, max_words: int, overlap_words: int) -> list[str]:
+    """Split a large fenced code block by complete lines, preserving indentation."""
+    lines = fence_block.splitlines()
+    if len(lines) < 2:
+        return _chunk_prose_words(fence_block, max_words, overlap_words)
+
+    open_fence = lines[0]
+    close_fence = lines[-1] if lines[-1].strip().startswith("```") else "```"
+    code_lines = lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]
+
+    fence_overhead = _word_count(open_fence) + _word_count(close_fence)
+    budget = max(10, max_words - fence_overhead)
+
+    if sum(_word_count(ln) for ln in code_lines) <= budget:
+        return [fence_block]
+
+    chunks: list[str] = []
+    n = len(code_lines)
+    start = 0
+
+    while start < n:
+        end = start
+        cur_words = 0
+        last_stmt_boundary = -1
+
+        while end < n:
+            lw = _word_count(code_lines[end])
+            if cur_words + lw > budget and end > start:
+                break
+            cur_words += lw
+            end += 1
+            # Prefer breaking at blank lines or unindented lines (top-level statements)
+            if end < n and (not code_lines[end].strip() or not code_lines[end].startswith((" ", "\t"))):
+                last_stmt_boundary = end
+
+        if end < n and last_stmt_boundary > start and cur_words > budget // 2:
+            end = last_stmt_boundary
+
+        slice_lines = code_lines[start:end]
+        # Fallback if a single line exceeds budget
+        if len(slice_lines) == 1 and _word_count(slice_lines[0]) > budget:
+            for sub in _chunk_prose_words(slice_lines[0], budget, min(overlap_words, budget // 2)):
+                chunks.append(f"{open_fence}\n{sub}\n{close_fence}")
+        else:
+            chunks.append(f"{open_fence}\n" + "\n".join(slice_lines) + f"\n{close_fence}")
+
+        if end >= n:
+            break
+
+        # Compute line-level overlap up to overlap_words
+        ov_words = 0
+        next_start = end
+        while next_start > start + 1 and ov_words < overlap_words:
+            cand = next_start - 1
+            w = _word_count(code_lines[cand])
+            if ov_words + w > overlap_words and next_start < end:
+                break
+            ov_words += w
+            next_start = cand
+        start = next_start if next_start < end else end
+
+    return chunks
+
+
+def chunk_section(section_body: str, max_words: int, overlap_words: int) -> list[str]:
+    """Chunk a section into <=max_words pieces, preserving code block formatting."""
+    parts = FENCE_RE.split(section_body)
+    atomic_blocks: list[tuple[bool, str]] = []
+    for part in parts:
+        if not part or not part.strip():
+            continue
+        is_code = bool(FENCE_RE.fullmatch(part))
+        if is_code:
+            atomic_blocks.append((True, part.strip("\n")))
+        else:
+            normalized = " ".join(part.split())
+            if normalized:
+                atomic_blocks.append((False, normalized))
+
+    chunks: list[str] = []
+    cur_parts: list[str] = []
+    cur_words = 0
+
+    def _flush() -> None:
+        nonlocal cur_parts, cur_words
+        if cur_parts:
+            chunks.append("\n\n".join(cur_parts))
+            cur_parts = []
+            cur_words = 0
+
+    for is_code, block in atomic_blocks:
+        bw = _word_count(block)
+        if cur_parts and cur_words + bw <= max_words:
+            cur_parts.append(block)
+            cur_words += bw
+            continue
+
+        _flush()
+        if bw <= max_words:
+            cur_parts = [block]
+            cur_words = bw
+        elif is_code:
+            for code_chunk in _chunk_code_block_by_lines(block, max_words, overlap_words):
+                chunks.append(code_chunk)
+        else:
+            for prose_chunk in _chunk_prose_words(block, max_words, overlap_words):
+                chunks.append(prose_chunk)
+
+    _flush()
+    return chunks
+
+
+def merge_small_chunks(
+    chunks: list[str], min_words: int = 20, max_words: int = 180
+) -> tuple[list[str], int, list[str]]:
+    """Merge chunks under min_words into previous (preferred) or next chunk in same section."""
+    if len(chunks) <= 1:
+        unmerged = [c for c in chunks if _word_count(c) < min_words]
+        return list(chunks), 0, unmerged
+
+    result = list(chunks)
+    merged_count = 0
+    i = 0
+    while i < len(result):
+        if _word_count(result[i]) < min_words:
+            if i > 0 and _word_count(result[i - 1]) + _word_count(result[i]) <= max_words:
+                result[i - 1] = f"{result[i - 1]}\n\n{result[i]}"
+                result.pop(i)
+                merged_count += 1
+                continue
+            if i + 1 < len(result) and _word_count(result[i]) + _word_count(result[i + 1]) <= max_words:
+                result[i + 1] = f"{result[i]}\n\n{result[i + 1]}"
+                result.pop(i)
+                merged_count += 1
+                continue
+        i += 1
+
+    unmerged = [c for c in result if _word_count(c) < min_words]
+    return result, merged_count, unmerged
 
 
 def build_corpus(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -210,6 +357,8 @@ def build_corpus(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str
     passages: list[dict[str, Any]] = []
     dropped_empty_pages = 0
     dropped_empty_chunks = 0
+    merged_small_count = 0
+    unmerged_small_passages: list[dict[str, Any]] = []
     active_pages = 0
 
     for md_path in md_files:
@@ -233,23 +382,29 @@ def build_corpus(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str
 
         page_chunk_idx = 0
         for section_title, section_body in sections:
-            word_chunks = chunk_words(section_body, max_words=max_words, overlap_words=overlap_words)
-            if not word_chunks:
+            raw_chunks = chunk_section(section_body, max_words=max_words, overlap_words=overlap_words)
+            if not raw_chunks:
                 dropped_empty_chunks += 1
                 continue
-            for chunk_text in word_chunks:
+            merged_chunks, merged_here, _ = merge_small_chunks(
+                raw_chunks, min_words=20, max_words=max_words
+            )
+            merged_small_count += merged_here
+
+            for chunk_text in merged_chunks:
                 if not chunk_text.strip():
                     dropped_empty_chunks += 1
                     continue
-                passages.append(
-                    {
-                        "id": f"{page_key}::{page_chunk_idx}",
-                        "title": section_title,
-                        "text": chunk_text,
-                        "source_path": source_path,
-                        "commit_hash": commit_hash,
-                    }
-                )
+                passage = {
+                    "id": f"{page_key}::{page_chunk_idx}",
+                    "title": section_title,
+                    "text": chunk_text,
+                    "source_path": source_path,
+                    "commit_hash": commit_hash,
+                }
+                passages.append(passage)
+                if _word_count(chunk_text) < 20:
+                    unmerged_small_passages.append(passage)
                 page_chunk_idx += 1
 
         if page_chunk_idx > 0:
@@ -257,12 +412,15 @@ def build_corpus(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str
         elif drop_empty_pages:
             dropped_empty_pages += 1
 
-    word_counts = [len(p["text"].split()) for p in passages]
+    word_counts = [_word_count(p["text"]) for p in passages]
     stats = {
         "total_md_files": len(md_files),
         "active_pages": active_pages,
         "dropped_empty_pages": dropped_empty_pages,
         "dropped_empty_chunks": dropped_empty_chunks,
+        "merged_small_chunks": merged_small_count,
+        "unmerged_small_chunks_count": len(unmerged_small_passages),
+        "unmerged_small_chunks": unmerged_small_passages,
         "chunk_count": len(passages),
         "word_count_min": min(word_counts) if word_counts else 0,
         "word_count_median": statistics.median(word_counts) if word_counts else 0,
@@ -286,16 +444,26 @@ def main() -> None:
         for passage in passages:
             f.write(json.dumps(passage, ensure_ascii=False) + "\n")
 
+    sha256 = hashlib.sha256(output_path.read_bytes()).hexdigest()
+
     print("=== Corpus Stats ===")
     for k, v in stats.items():
+        if k == "unmerged_small_chunks":
+            continue
         print(f"{k}: {v}")
+    print(f"corpus_sha256: {sha256}")
+
+    if stats["unmerged_small_chunks"]:
+        print("\n=== Unmerged Small Chunks (<20 words) ===")
+        for p in stats["unmerged_small_chunks"]:
+            print(f"- {p['id']} ({_word_count(p['text'])} words) | {p['title']} | {p['text']!r}")
 
     if args.print_sample > 0 and passages:
         rng = random.Random(int(config.get("seed", 42)))
         sample = rng.sample(passages, min(args.print_sample, len(passages)))
         print(f"\n=== {len(sample)} Random Chunks (seed={config.get('seed', 42)}) ===")
         for idx, p in enumerate(sample, 1):
-            wc = len(p["text"].split())
+            wc = _word_count(p["text"])
             print(f"\n--- Sample {idx} | id={p['id']} | words={wc} ---")
             print(f"title: {p['title']}")
             print(f"source_path: {p['source_path']}")

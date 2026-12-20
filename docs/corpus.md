@@ -5,6 +5,7 @@
 - **Commit Hash:** `be154114d8e42cb8700f6da5e674581ee45acca0`
 - **Licence:** MIT License (full text copied to `data/raw/LICENSE`)
 - **Date Downloaded:** `2026-12-20`
+- **Corpus SHA-256 (`data/corpus.jsonl`):** `76776de851d0ecccf92a3cb23ea2823901f3b19378715837a1717ec68aa27715`
 
 ## Include / Exclude Rules
 
