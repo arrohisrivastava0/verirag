@@ -51,7 +51,7 @@ def _mock_corpus_file(tmp_path: Path) -> Path:
                 "in_cluster": False,
             }
         )
-    # Short and clustered passages that MUST be skipped by sampling
+    # Short, clustered, and mostly-code passages that MUST be skipped by sampling
     passages.append(
         {
             "id": "fastapi/short::0",
@@ -76,13 +76,29 @@ def _mock_corpus_file(tmp_path: Path) -> Path:
             "in_cluster": True,
         }
     )
+    passages.append(
+        {
+            "id": "fastapi/mostly_code::0",
+            "source": "fastapi",
+            "title": "Mostly Code",
+            "text": (
+                "Brief intro.\n\n```python\n"
+                + " ".join(f"x{i} = {i}" for i in range(30))
+                + "\n```"
+            ),
+            "source_path": "docs/en/docs/mostly_code.md",
+            "commit_hash": "abc",
+            "short": False,
+            "in_cluster": False,
+        }
+    )
 
     path = tmp_path / "corpus.jsonl"
     path.write_text("\n".join(json.dumps(p) for p in passages) + "\n", encoding="utf-8")
     return path
 
 
-def test_sampling_skips_short_and_cluster_and_balances_sources(tmp_path: Path) -> None:
+def test_sampling_skips_short_cluster_and_mostly_code_and_balances_sources(tmp_path: Path) -> None:
     corpus_path = _mock_corpus_file(tmp_path)
     passages = [json.loads(l) for l in corpus_path.read_text(encoding="utf-8").splitlines() if l.strip()]
 
@@ -93,6 +109,7 @@ def test_sampling_skips_short_and_cluster_and_balances_sources(tmp_path: Path) -
     ids = [p["id"] for p, _ in sampled]
     assert "fastapi/short::0" not in ids
     assert "pydantic/cluster::0" not in ids
+    assert "fastapi/mostly_code::0" not in ids
 
     fa_count = sum(1 for p, _ in sampled if p["source"] == "fastapi")
     py_count = sum(1 for p, _ in sampled if p["source"] == "pydantic")
@@ -100,13 +117,7 @@ def test_sampling_skips_short_and_cluster_and_balances_sources(tmp_path: Path) -
     assert fa_count == 13
     assert py_count == 7
     assert para_count == 8
-
-    pairs = draft_candidates.sample_multi_pairs(passages, count=4, seed=42)
-    assert len(pairs) == 4
-    for p1, p2 in pairs:
-        assert p1["id"] != p2["id"]
-        assert not p1["short"] and not p1["in_cluster"]
-        assert not p2["short"] and not p2["in_cluster"]
+    assert not hasattr(draft_candidates, "sample_multi_pairs")
 
 
 def test_generate_candidates_writes_only_candidates_and_caches_sqlite(tmp_path: Path) -> None:
@@ -120,9 +131,10 @@ def test_generate_candidates_writes_only_candidates_and_caches_sqlite(tmp_path: 
     def fake_llm(**kwargs):
         call_counter[0] += 1
         return {
-            "response_text": f"How does FastAPI dependency validation handle async feature {call_counter[0]}?",
+            "response_text": f"What happens during endpoint startup when input schema checks run {call_counter[0]}?",
             "prompt_tokens": 50,
             "completion_tokens": 15,
+            "reasoning_tokens": 4,
             "total_tokens": 65,
         }
 
@@ -131,8 +143,7 @@ def test_generate_candidates_writes_only_candidates_and_caches_sqlite(tmp_path: 
         corpus_path=corpus_path,
         output_path=out_path,
         cache_db_path=cache_db,
-        single_count=5,
-        multi_count=2,
+        single_count=7,
         unanswerable_count=3,
         seed=42,
         llm_fn=fake_llm,
@@ -144,17 +155,21 @@ def test_generate_candidates_writes_only_candidates_and_caches_sqlite(tmp_path: 
     assert len(cands_1) == 10
     assert stats_1["live_calls"] == 10
     assert stats_1["cache_hits"] == 0
+    assert stats_1["initial_rejected"] == 0
+    assert stats_1["dropped"] == 0
     assert stats_1["total_tokens"] == 650
 
     for c in cands_1:
         assert c["status"] == "pending"
+        assert c["draft_model"] == draft_candidates.DEFAULT_MODEL
         if c["suggested_qtype"] == "unanswerable":
             assert c["suggested_gold_ids"] == []
             assert "source_passage_text" not in c
             assert 1 <= len(c["keyword_hits"]) <= 3
         else:
-            assert len(c["suggested_gold_ids"]) >= 1
+            assert len(c["suggested_gold_ids"]) == 1
             assert isinstance(c["source_passage_text"], str) and c["source_passage_text"]
+            assert c["filter"]["passed"] is True
             assert "keyword_hits" not in c
 
     # Second run with same seed must hit SQLite cache completely
@@ -163,8 +178,7 @@ def test_generate_candidates_writes_only_candidates_and_caches_sqlite(tmp_path: 
         corpus_path=corpus_path,
         output_path=out_path,
         cache_db_path=cache_db,
-        single_count=5,
-        multi_count=2,
+        single_count=7,
         unanswerable_count=3,
         seed=42,
         llm_fn=fake_llm,
@@ -174,6 +188,61 @@ def test_generate_candidates_writes_only_candidates_and_caches_sqlite(tmp_path: 
     assert stats_2["live_calls"] == 0
     assert stats_2["cache_hits"] == 10
     assert [c["question"] for c in cands_2] == [c["question"] for c in cands_1]
+
+
+def test_filter_rejects_overlap_regenerates_once_and_drops(tmp_path: Path) -> None:
+    passage_text = (
+        "FastAPI dependency injection handles async request lifecycle cleanly "
+        "with typed parameters and OpenAPI schema generation."
+    )
+    # 3-gram overlap must fail both single and paraphrase
+    ok_3gram, info_3gram = draft_candidates.check_candidate_filter(
+        "When does async request lifecycle run in routes?",
+        passage_text,
+        "single",
+    )
+    assert not ok_3gram
+    assert any("3gram_overlap" in r for r in info_3gram["reasons"])
+
+    # 40% content overlap (2/5 words: fastapi, async) passes single (<=50%) but fails paraphrase (<=35%)
+    q_40 = "How does FastAPI configure async worker tasks?"
+    ok_single, _ = draft_candidates.check_candidate_filter(q_40, passage_text, "single")
+    ok_para, info_para = draft_candidates.check_candidate_filter(q_40, passage_text, "paraphrase")
+    assert ok_single is True
+    assert ok_para is False
+    assert any("content_overlap" in r for r in info_para["reasons"])
+
+    # End-to-end: 2 single jobs; job 1 passes on retry, job 2 fails twice and is dropped
+    corpus_path = _mock_corpus_file(tmp_path)
+    out_path = tmp_path / "candidates.jsonl"
+    cache_db = tmp_path / "llm_cache.sqlite"
+    calls = [0]
+
+    def fake_llm(**kwargs):
+        calls[0] += 1
+        user_prompt = kwargs["user_prompt"]
+        if "RETRY FEEDBACK" in user_prompt:
+            if calls[0] == 2:
+                return {"response_text": "What behavior occurs for incoming payload checks?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            return {"response_text": "FastAPI dependency injection Pydantic ConfigDict strict validation?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        return {"response_text": "FastAPI dependency injection Pydantic ConfigDict strict validation?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    cands, stats = draft_candidates.generate_candidates(
+        corpus_path=corpus_path,
+        output_path=out_path,
+        cache_db_path=cache_db,
+        single_count=2,
+        unanswerable_count=0,
+        paraphrase_ratio=0.0,
+        seed=42,
+        llm_fn=fake_llm,
+    )
+    assert calls[0] == 4
+    assert len(cands) == 1
+    assert stats["initial_rejected"] == 2
+    assert stats["regenerated_accepted"] == 1
+    assert stats["dropped"] == 1
+    assert stats["rejection_rate"] == 1.0
 
 
 def test_over_200_calls_requires_confirmation(tmp_path: Path) -> None:
@@ -193,8 +262,7 @@ def test_over_200_calls_requires_confirmation(tmp_path: Path) -> None:
             corpus_path=corpus_path,
             output_path=out_path,
             cache_db_path=cache_db,
-            single_count=4,
-            multi_count=2,
+            single_count=6,
             unanswerable_count=2,
             max_calls=5,
             llm_fn=fake_llm,
