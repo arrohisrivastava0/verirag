@@ -460,6 +460,12 @@ def _display_candidate_for_review(
     output_fn(f"Question:   {question_text}")
     output_fn(f"qtype:      {qtype} | answerable={answerable}")
     output_fn(f"gold_ids:   {gold_ids}")
+    if "overlap_content" in cand or "longest_shared_run" in cand or "overlap_flag" in cand:
+        output_fn(
+            f"overlap:    overlap_content={cand.get('overlap_content')} | "
+            f"longest_shared_run={cand.get('longest_shared_run')} | "
+            f"overlap_flag={cand.get('overlap_flag')}"
+        )
     if gold_ids:
         output_fn("--- Suggested Gold Passage(s) ---")
         for gid in gold_ids:
@@ -513,7 +519,8 @@ def run_review_session(
         if cand.get("status", "pending") != "pending":
             continue
 
-        question_text = str(cand.get("question", "")).strip()
+        original_question = str(cand.get("question", "")).strip()
+        question_text = original_question
         qtype = str(cand.get("suggested_qtype", "single"))
         gold_ids = list(cand.get("suggested_gold_ids", []))
         answerable = qtype != "unanswerable"
@@ -581,6 +588,8 @@ def run_review_session(
                     "qtype": qtype,
                     "origin": "llm_draft_human_verified",
                 }
+                if question_text != original_question:
+                    record["draft_question"] = original_question
                 errors = validate_question(
                     record,
                     valid_passage_ids=valid_ids,

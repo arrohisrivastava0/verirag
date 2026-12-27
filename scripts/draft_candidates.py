@@ -1,7 +1,7 @@
 """Generate LLM candidate questions for human review (writes data/candidates.jsonl only).
 
 Never writes to data/questions.jsonl. Uses GROQ_API_KEY from .env (or env),
-caches all LLM responses in SQLite, prints token usage and filter rejection stats,
+caches all LLM responses in SQLite, prints token usage and overlap flag stats,
 and asks confirmation before executing more than 200 LLM calls.
 """
 
@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 import requests
 
+from verirag.data.overlap import compute_overlap_metrics, tokenize_keywords
 from verirag.data.questions import load_corpus
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -30,9 +31,19 @@ DEFAULT_MODEL = "openai/gpt-oss-20b"
 DEFAULT_REASONING_EFFORT = "low"
 DEFAULT_MAX_TOKENS = 1024
 MAX_CALLS_WITHOUT_CONFIRM = 200
-SINGLE_MAX_OVERLAP_RATIO = 0.50
-PARAPHRASE_MAX_OVERLAP_RATIO = 0.35
+MIN_PASSAGE_WORDS = 50
+MAX_PASSAGE_WORDS = 180
+MIN_PROSE_RATIO = 0.60
+MAX_QUESTION_WORDS = 25
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+MC_PHRASING_RE = re.compile(
+    r"\b(?:which\s+(?:of\s+the\s+following|option|choice)|select\s+the\s+(?:correct|best)\s+option)\b",
+    re.IGNORECASE,
+)
+META_MENTION_PATTERNS = tuple(
+    (phrase, re.compile(rf"\b{re.escape(phrase)}\b", re.IGNORECASE))
+    for phrase in ("the passage", "the docs", "the documentation", "this example")
+)
 
 STYLES: tuple[str, ...] = (
     "how-to",
@@ -45,12 +56,6 @@ UNANSWERABLE_MODES: tuple[str, ...] = (
     "other_framework",
     "fastapi_pydantic_mixup",
 )
-STOPWORDS = {
-    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
-    "for", "from", "how", "if", "in", "into", "is", "it", "its", "of", "on",
-    "or", "that", "the", "this", "to", "use", "using", "what", "when", "where",
-    "which", "why", "with", "you", "your",
-}
 
 
 def load_env_file(env_path: Path = Path(".env")) -> dict[str, str]:
@@ -199,7 +204,7 @@ def call_groq_chat(
     reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     timeout: int = 60,
-    max_rate_limit_retries: int = 4,
+    max_rate_limit_retries: int = 6,
 ) -> dict[str, Any]:
     """Call Groq OpenAI-compatible chat completions endpoint with short 429 backoff."""
     payload: dict[str, Any] = {
@@ -255,72 +260,40 @@ def call_groq_chat(
     }
 
 
-def _tokenize_words(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9_]+", text.lower())
-
-
-def _tokenize_keywords(text: str) -> list[str]:
-    return [t for t in _tokenize_words(text) if len(t) > 1 and t not in STOPWORDS]
-
-
-def is_mostly_code(text: str, max_code_ratio: float = 0.50) -> bool:
-    """Return True if a passage is empty or more than half its words are inside fenced code."""
+def prose_ratio(text: str) -> float:
+    """Return fraction of words outside fenced code blocks."""
     total_words = len(text.split())
     if total_words == 0:
-        return True
+        return 0.0
     code_words = sum(len(m.group(0).split()) for m in FENCED_CODE_RE.finditer(text))
-    return (code_words / total_words) > max_code_ratio
+    return max(0.0, 1.0 - (code_words / total_words))
 
 
-def check_candidate_filter(
-    question: str,
-    passage_text: str,
-    qtype: str,
-) -> tuple[bool, dict[str, Any]]:
-    """Reject candidates with >=3-word contiguous runs or excessive content-word overlap."""
-    threshold = PARAPHRASE_MAX_OVERLAP_RATIO if qtype == "paraphrase" else SINGLE_MAX_OVERLAP_RATIO
-    q_words = _tokenize_words(question)
-    p_words = _tokenize_words(passage_text)
+def is_eligible_passage(passage: dict[str, Any]) -> bool:
+    """Require non-short, non-cluster, 50-180 words, and >=60% prose."""
+    if passage.get("short") or passage.get("in_cluster"):
+        return False
+    text = str(passage.get("text", ""))
+    word_count = len(text.split())
+    if word_count < MIN_PASSAGE_WORDS or word_count > MAX_PASSAGE_WORDS:
+        return False
+    return prose_ratio(text) >= MIN_PROSE_RATIO
 
-    if not q_words:
-        return False, {
-            "passed": False,
-            "reasons": ["empty"],
-            "trigram_hits": [],
-            "content_overlap_ratio": 0.0,
-            "threshold": threshold,
-        }
 
+def check_hard_rejection(question: str) -> list[str]:
+    """Reject only empty, >25 words, multiple-choice phrasing, or meta-mentions."""
+    q = question.strip()
+    if not q:
+        return ["empty"]
     reasons: list[str] = []
-    trigram_hits: list[str] = []
-    if len(q_words) >= 3 and len(p_words) >= 3:
-        p_trigrams = set(zip(p_words, p_words[1:], p_words[2:]))
-        seen_hits: set[tuple[str, str, str]] = set()
-        for tri in zip(q_words, q_words[1:], q_words[2:]):
-            if tri in p_trigrams and tri not in seen_hits:
-                seen_hits.add(tri)
-                trigram_hits.append(" ".join(tri))
-    if trigram_hits:
-        reasons.append(f"3gram_overlap:{trigram_hits[0]}")
-
-    q_content = set(_tokenize_keywords(question))
-    p_content = set(_tokenize_keywords(passage_text))
-    if not q_content:
-        overlap_ratio = 0.0
-        reasons.append("no_content_words")
-    else:
-        overlap_ratio = len(q_content & p_content) / len(q_content)
-        if overlap_ratio > threshold:
-            reasons.append(f"content_overlap:{overlap_ratio:.2f}>{threshold:.2f}")
-
-    passed = len(reasons) == 0
-    return passed, {
-        "passed": passed,
-        "reasons": reasons,
-        "trigram_hits": trigram_hits,
-        "content_overlap_ratio": round(overlap_ratio, 4),
-        "threshold": threshold,
-    }
+    if len(q.split()) > MAX_QUESTION_WORDS:
+        reasons.append(f"over_{MAX_QUESTION_WORDS}_words")
+    if MC_PHRASING_RE.search(q):
+        reasons.append("multiple_choice_phrasing")
+    for phrase, pat in META_MENTION_PATTERNS:
+        if pat.search(q):
+            reasons.append(f"meta_mention:{phrase}")
+    return reasons
 
 
 def keyword_search_top_k(
@@ -329,7 +302,7 @@ def keyword_search_top_k(
     k: int = 3,
 ) -> list[dict[str, Any]]:
     """Lightweight IDF-weighted keyword search over corpus passages."""
-    q_tokens = set(_tokenize_keywords(query))
+    q_tokens = set(tokenize_keywords(query))
     if not q_tokens:
         return []
 
@@ -339,8 +312,8 @@ def keyword_search_top_k(
     title_tokens_list: list[set[str]] = []
 
     for p in passages:
-        dt = set(_tokenize_keywords(p["text"]))
-        tt = set(_tokenize_keywords(p["title"]))
+        dt = set(tokenize_keywords(p["text"]))
+        tt = set(tokenize_keywords(p["title"]))
         combined = dt | tt
         doc_tokens_list.append(combined)
         title_tokens_list.append(tt)
@@ -381,6 +354,15 @@ def _clean_generated_question(raw: str) -> str:
     return text
 
 
+def get_eligible_passages(
+    passages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Return eligible passages and per-source counts."""
+    eligible = [p for p in passages if is_eligible_passage(p)]
+    by_source = dict(sorted(Counter(str(p.get("source", "unknown")) for p in eligible).items()))
+    return eligible, by_source
+
+
 def sample_single_passages(
     passages: list[dict[str, Any]],
     count: int,
@@ -388,14 +370,10 @@ def sample_single_passages(
     paraphrase_ratio: float = 0.40,
     seed: int = 42,
 ) -> list[tuple[dict[str, Any], str]]:
-    """Sample non-short, non-cluster, non-mostly-code passages (~65% fastapi, ~35% pydantic)."""
+    """Sample eligible passages (~65% fastapi, ~35% pydantic) with ~40% paraphrase."""
     if count <= 0:
         return []
-    eligible = [
-        p
-        for p in passages
-        if not p.get("short") and not p.get("in_cluster") and not is_mostly_code(p["text"])
-    ]
+    eligible, _ = get_eligible_passages(passages)
     fa_pool = [p for p in eligible if p.get("source") == "fastapi"]
     py_pool = [p for p in eligible if p.get("source") == "pydantic"]
 
@@ -426,47 +404,28 @@ def build_single_prompt(passage: dict[str, Any], qtype: str, style: str) -> tupl
         "You write realistic, concise developer technical questions for a QA benchmark. "
         "Output ONLY a single question with no preamble, quotes, or numbering."
     )
-    if qtype == "paraphrase":
-        overlap_rule = (
-            "- PARAPHRASE REQUIREMENT: Rephrase heavily in fresh developer words. "
-            "Keep content-word overlap with the passage <= 35% and NEVER copy 3 or more consecutive words.\n"
-        )
-    else:
-        overlap_rule = (
-            "- Keep content-word overlap with the passage <= 50% and NEVER copy 3 or more consecutive words.\n"
-        )
+    style_note = (
+        "Write in paraphrase style: keep exact library/API terms, but substantially rephrase the surrounding sentence structure and non-API words."
+        if qtype == "paraphrase"
+        else "Avoid copying the passage's sentence structure verbatim."
+    )
     user_prompt = (
-        f"Write ONE question whose answer is stated explicitly in the passage below.\n"
+        f"Ask ONE question about ONE fact stated explicitly in the passage below.\n"
         f"Style: {style}.\n"
         f"Strict rules:\n"
-        f"- The answer must be stated explicitly in the passage (no inference; do not ask 'why' unless the passage explicitly explains why).\n"
+        f"- Ask about ONE explicit fact only; do NOT ask about anything that requires inference.\n"
+        f"- Use the library's own terms for technical concepts (do NOT paraphrase API names or technical terms), "
+        f"but avoid copying the passage's sentence structure.\n"
+        f"- {style_note}\n"
         f"- Make the question self-contained.\n"
-        f"- You may use only names that belong to the real FastAPI or Pydantic API; NEVER use variable, function, route, class, or literal value names that exist only in an example.\n"
+        f"- NEVER use variable, function, class, route, or literal names that exist only inside example code.\n"
         f"- No multiple-choice phrasing (never say 'which option').\n"
         f"- Do not stack multiple ideas with 'and'.\n"
         f"- At most 25 words.\n"
         f"- Never say 'the passage', 'the docs', 'the documentation', or 'this example'.\n"
-        f"{overlap_rule}"
         f"Passage:\n{passage['text']}"
     )
     return system_prompt, user_prompt
-
-
-def build_retry_prompt(
-    base_user_prompt: str,
-    previous_question: str,
-    filter_info: dict[str, Any],
-    qtype: str,
-) -> str:
-    """Append rejection feedback so the single regeneration attempt avoids overlap."""
-    pct = int(filter_info["threshold"] * 100)
-    reasons = ", ".join(filter_info["reasons"])
-    return (
-        f"{base_user_prompt}\n\n"
-        f"RETRY FEEDBACK: Your previous draft ({previous_question!r}) was rejected ({reasons}). "
-        f"Write a fresh {qtype} question under 25 words using different words: "
-        f"zero runs of 3+ consecutive words from the passage and <= {pct}% content-word overlap."
-    )
 
 
 def build_unanswerable_prompt(topic_hint: str, mode: str, style: str) -> tuple[str, str]:
@@ -510,10 +469,15 @@ def generate_candidates(
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Sample tasks, query LLM (with SQLite cache + overlap filter), and write candidates JSONL."""
+    """Sample eligible passages, query LLM (with SQLite cache), flag overlap, and write JSONL."""
     passages, _ = load_corpus(corpus_path)
-    rng = random.Random(seed)
+    eligible, eligible_by_source = get_eligible_passages(passages)
+    output_fn(
+        f"Eligible passages (50-180w, >=60% prose, non-short, non-cluster): "
+        f"total={len(eligible)} | by_source={eligible_by_source}"
+    )
 
+    rng = random.Random(seed)
     single_tasks = sample_single_passages(
         passages,
         count=single_count,
@@ -522,11 +486,7 @@ def generate_candidates(
         seed=seed,
     )
 
-    eligible_topics = [
-        p["title"]
-        for p in passages
-        if not p.get("short") and not p.get("in_cluster") and not is_mostly_code(p["text"])
-    ]
+    eligible_topics = [p["title"] for p in eligible]
     rng.shuffle(eligible_topics)
 
     planned_jobs: list[dict[str, Any]] = []
@@ -602,45 +562,36 @@ def generate_candidates(
             "completion_tokens": 0,
             "reasoning_tokens": 0,
             "total_tokens": 0,
-            "initial_rejected": 0,
-            "regenerated_accepted": 0,
-            "dropped": 0,
+            "eligible_total": len(eligible),
+            "eligible_by_source": eligible_by_source,
+            "hard_rejected": 0,
+            "hard_rejection_reasons": [],
+            "flagged_count": 0,
             "kept": 0,
-            "rejection_rate": 0.0,
         }
 
-        def _invoke(sys_p: str, usr_p: str) -> tuple[dict[str, Any], bool]:
-            nonlocal api_key
-            ckey = cache.make_key(
-                model,
-                0.7,
-                sys_p,
-                usr_p,
-                reasoning_effort=reasoning_effort,
-                max_tokens=max_tokens,
-            )
-            cached = cache.get(ckey)
+        candidates: list[dict[str, Any]] = []
+        cand_num = 0
+        for job in planned_jobs:
+            cached = cache.get(job["cache_key"])
             if cached is not None:
-                usage_stats["cache_hits"] += 1
                 res = cached
-                was_cached = True
+                usage_stats["cache_hits"] += 1
             else:
-                if not api_key and llm_fn is None:
-                    api_key = get_groq_api_key(env_path)
                 res = caller(
                     api_key=api_key,
                     model=model,
-                    system_prompt=sys_p,
-                    user_prompt=usr_p,
+                    system_prompt=job["system_prompt"],
+                    user_prompt=job["user_prompt"],
                     temperature=0.7,
                     reasoning_effort=reasoning_effort,
                     max_tokens=max_tokens,
                 )
                 cache.put(
-                    cache_key=ckey,
+                    cache_key=job["cache_key"],
                     model=model,
-                    system_prompt=sys_p,
-                    user_prompt=usr_p,
+                    system_prompt=job["system_prompt"],
+                    user_prompt=job["user_prompt"],
                     response_text=res["response_text"],
                     prompt_tokens=int(res.get("prompt_tokens", 0)),
                     completion_tokens=int(res.get("completion_tokens", 0)),
@@ -648,61 +599,20 @@ def generate_candidates(
                     total_tokens=int(res.get("total_tokens", 0)),
                 )
                 usage_stats["live_calls"] += 1
-                was_cached = False
 
             usage_stats["prompt_tokens"] += int(res.get("prompt_tokens", 0))
             usage_stats["completion_tokens"] += int(res.get("completion_tokens", 0))
             usage_stats["reasoning_tokens"] += int(res.get("reasoning_tokens", 0))
             usage_stats["total_tokens"] += int(res.get("total_tokens", 0))
-            return res, was_cached
 
-        candidates: list[dict[str, Any]] = []
-        cand_num = 0
-        for job in planned_jobs:
-            res, _ = _invoke(job["system_prompt"], job["user_prompt"])
             question = _clean_generated_question(res["response_text"])
-            filter_result: dict[str, Any] | None = None
-            regenerated = False
-
-            if job["qtype"] in ("single", "paraphrase"):
-                passed, filter_result = check_candidate_filter(
-                    question,
-                    job["source_passage_text"],
-                    job["qtype"],
+            rej_reasons = check_hard_rejection(question)
+            if rej_reasons:
+                usage_stats["hard_rejected"] += 1
+                usage_stats["hard_rejection_reasons"].append(
+                    {"qtype": job["qtype"], "reasons": rej_reasons, "question": question}
                 )
-                if not passed:
-                    usage_stats["initial_rejected"] += 1
-                    regenerated = True
-                    retry_prompt = build_retry_prompt(
-                        job["user_prompt"],
-                        question,
-                        filter_result,
-                        job["qtype"],
-                    )
-                    res2, _ = _invoke(job["system_prompt"], retry_prompt)
-                    question = _clean_generated_question(res2["response_text"])
-                    passed, filter_result = check_candidate_filter(
-                        question,
-                        job["source_passage_text"],
-                        job["qtype"],
-                    )
-                    if not passed:
-                        usage_stats["dropped"] += 1
-                        continue
-                    usage_stats["regenerated_accepted"] += 1
-            elif not question:
-                usage_stats["initial_rejected"] += 1
-                regenerated = True
-                retry_prompt = (
-                    job["user_prompt"]
-                    + "\n\nRETRY: Your previous response was empty. Output ONE short question."
-                )
-                res2, _ = _invoke(job["system_prompt"], retry_prompt)
-                question = _clean_generated_question(res2["response_text"])
-                if not question:
-                    usage_stats["dropped"] += 1
-                    continue
-                usage_stats["regenerated_accepted"] += 1
+                continue
 
             cand_num += 1
             record: dict[str, Any] = {
@@ -713,24 +623,20 @@ def generate_candidates(
                 "draft_model": model,
                 "status": "pending",
             }
-            if filter_result is not None:
-                record["filter"] = {
-                    **filter_result,
-                    "regenerated": regenerated,
-                }
             if job["qtype"] == "unanswerable":
                 record["keyword_hits"] = keyword_search_top_k(question, passages, k=3)
             else:
+                overlap = compute_overlap_metrics(question, job["source_passage_text"])
+                record["overlap_content"] = overlap["overlap_content"]
+                record["longest_shared_run"] = overlap["longest_shared_run"]
+                record["overlap_flag"] = overlap["overlap_flag"]
+                if overlap["overlap_flag"]:
+                    usage_stats["flagged_count"] += 1
                 record["source_passage_text"] = job["source_passage_text"]
 
             candidates.append(record)
 
         usage_stats["kept"] = len(candidates)
-        usage_stats["rejection_rate"] = (
-            round(usage_stats["initial_rejected"] / len(planned_jobs), 4)
-            if planned_jobs
-            else 0.0
-        )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with output_path.open("w", encoding="utf-8") as f:
@@ -740,10 +646,7 @@ def generate_candidates(
         output_fn(
             f"Wrote {len(candidates)}/{len(planned_jobs)} candidates to {output_path} | "
             f"live_calls={usage_stats['live_calls']}, cache_hits={usage_stats['cache_hits']}, "
-            f"initial_rejected={usage_stats['initial_rejected']}, "
-            f"regenerated_accepted={usage_stats['regenerated_accepted']}, "
-            f"dropped={usage_stats['dropped']}, "
-            f"rejection_rate={usage_stats['rejection_rate'] * 100:.1f}%, "
+            f"hard_rejected={usage_stats['hard_rejected']}, overlap_flagged={usage_stats['flagged_count']}, "
             f"prompt_tokens={usage_stats['prompt_tokens']}, "
             f"completion_tokens={usage_stats['completion_tokens']}, "
             f"reasoning_tokens={usage_stats['reasoning_tokens']}, "
