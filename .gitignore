@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 .env
 /data/*
+!/data/questions.jsonl
+!/data/dup_clusters.json
 !/data/README.md
 *.egg-info/
 *.sqlite

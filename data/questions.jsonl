@@ -1,0 +1,1 @@
+{"qid": "q0001", "question": "What happens when Pydantic receives a value that does not match the type declared for a model field?", "answerable": true, "gold_ids": ["pydantic/why::7"], "split": "unassigned", "qtype": "paraphrase", "origin": "human"}
