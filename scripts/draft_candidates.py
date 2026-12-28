@@ -10,10 +10,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 import random
 import re
+import shutil
 import sqlite3
 import time
 from collections import Counter
@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 import requests
 
-from verirag.data.overlap import compute_overlap_metrics, tokenize_keywords
+from verirag.data.overlap import bm25_search_top_k, compute_overlap_metrics
 from verirag.data.questions import load_corpus
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -35,6 +35,7 @@ MIN_PASSAGE_WORDS = 50
 MAX_PASSAGE_WORDS = 180
 MIN_PROSE_RATIO = 0.60
 MAX_QUESTION_WORDS = 25
+LIKELY_ANSWERABLE_OVERLAP = 0.60
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 MC_PHRASING_RE = re.compile(
     r"\b(?:which\s+(?:of\s+the\s+following|option|choice)|select\s+the\s+(?:correct|best)\s+option)\b",
@@ -42,18 +43,26 @@ MC_PHRASING_RE = re.compile(
 )
 META_MENTION_PATTERNS = tuple(
     (phrase, re.compile(rf"\b{re.escape(phrase)}\b", re.IGNORECASE))
-    for phrase in ("the passage", "the docs", "the documentation", "this example")
+    for phrase in (
+        "the passage",
+        "the docs",
+        "the documentation",
+        "this example",
+        "the function",
+        "the example",
+        "the app",
+    )
 )
 
 STYLES: tuple[str, ...] = (
     "how-to",
     "what-happens-if",
-    "when-does",
     "what-is-used-for",
 )
 UNANSWERABLE_MODES: tuple[str, ...] = (
     "invented_parameter",
     "other_framework",
+    "different_release",
     "fastapi_pydantic_mixup",
 )
 
@@ -220,15 +229,21 @@ def call_groq_chat(
         payload["reasoning_effort"] = reasoning_effort
 
     for attempt in range(max_rate_limit_retries + 1):
-        resp = requests.post(
-            GROQ_API_URL,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=timeout,
-        )
+        try:
+            resp = requests.post(
+                GROQ_API_URL,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=timeout,
+            )
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if attempt >= max_rate_limit_retries:
+                raise
+            time.sleep(min(30.0, 2.0 * (attempt + 1)))
+            continue
         if resp.status_code == 429 and attempt < max_rate_limit_retries:
             body_lower = resp.text.lower()
             if "tokens per day" in body_lower or "requests per day" in body_lower:
@@ -241,6 +256,9 @@ def call_groq_chat(
             if wait_s > 120.0:
                 resp.raise_for_status()
             time.sleep(max(1.0, wait_s + 0.5))
+            continue
+        if resp.status_code >= 500 and attempt < max_rate_limit_retries:
+            time.sleep(min(30.0, 2.0 * (attempt + 1)))
             continue
         resp.raise_for_status()
         break
@@ -299,51 +317,16 @@ def check_hard_rejection(question: str) -> list[str]:
 def keyword_search_top_k(
     query: str,
     passages: list[dict[str, Any]],
-    k: int = 3,
+    k: int = 5,
+    include_text_top_n: int = 0,
 ) -> list[dict[str, Any]]:
-    """Lightweight IDF-weighted keyword search over corpus passages."""
-    q_tokens = set(tokenize_keywords(query))
-    if not q_tokens:
-        return []
-
-    n_docs = len(passages)
-    df: Counter[str] = Counter()
-    doc_tokens_list: list[set[str]] = []
-    title_tokens_list: list[set[str]] = []
-
-    for p in passages:
-        dt = set(tokenize_keywords(p["text"]))
-        tt = set(tokenize_keywords(p["title"]))
-        combined = dt | tt
-        doc_tokens_list.append(combined)
-        title_tokens_list.append(tt)
-        for tok in q_tokens & combined:
-            df[tok] += 1
-
-    scored: list[tuple[float, int, dict[str, Any]]] = []
-    for idx, p in enumerate(passages):
-        overlap = q_tokens & doc_tokens_list[idx]
-        if not overlap:
-            continue
-        score = 0.0
-        for tok in overlap:
-            idf = math.log((n_docs + 1) / (df[tok] + 1)) + 1.0
-            boost = 1.5 if tok in title_tokens_list[idx] else 1.0
-            score += idf * boost
-        scored.append((-score, idx, p))
-
-    scored.sort(key=lambda item: (item[0], item[1]))
-    hits: list[dict[str, Any]] = []
-    for neg_score, _, p in scored[:k]:
-        hits.append(
-            {
-                "id": p["id"],
-                "source": p["source"],
-                "title": p["title"],
-                "score": round(-neg_score, 4),
-            }
-        )
-    return hits
+    """BM25 keyword search over corpus passages."""
+    return bm25_search_top_k(
+        query=query,
+        passages=passages,
+        k=k,
+        include_text_top_n=include_text_top_n,
+    )
 
 
 def _clean_generated_question(raw: str) -> str:
@@ -401,7 +384,7 @@ def sample_single_passages(
 
 def build_single_prompt(passage: dict[str, Any], qtype: str, style: str) -> tuple[str, str]:
     system_prompt = (
-        "You write realistic, concise developer technical questions for a QA benchmark. "
+        "You write realistic, self-contained developer technical questions for a QA benchmark. "
         "Output ONLY a single question with no preamble, quotes, or numbering."
     )
     style_note = (
@@ -409,20 +392,21 @@ def build_single_prompt(passage: dict[str, Any], qtype: str, style: str) -> tupl
         if qtype == "paraphrase"
         else "Avoid copying the passage's sentence structure verbatim."
     )
+    library_name = "FastAPI" if passage.get("source") == "fastapi" else "Pydantic"
     user_prompt = (
-        f"Ask ONE question about ONE fact stated explicitly in the passage below.\n"
+        f"Ask ONE question about ONE fact stated explicitly in the passage below ({library_name}).\n"
         f"Style: {style}.\n"
         f"Strict rules:\n"
-        f"- Ask about ONE explicit fact only; do NOT ask about anything that requires inference.\n"
+        f"- The question MUST be understandable WITHOUT seeing the passage and MUST name the library ({library_name}) or feature/concept involved.\n"
+        f"- Ask ONLY about something the passage itself states in prose or shows; do NOT ask about anything that needs inference or the following chunk.\n"
         f"- Use the library's own terms for technical concepts (do NOT paraphrase API names or technical terms), "
         f"but avoid copying the passage's sentence structure.\n"
         f"- {style_note}\n"
-        f"- Make the question self-contained.\n"
         f"- NEVER use variable, function, class, route, or literal names that exist only inside example code.\n"
+        f"- NEVER say 'the function', 'the example', 'the app', 'the passage', 'the docs', 'the documentation', or 'this example'.\n"
         f"- No multiple-choice phrasing (never say 'which option').\n"
         f"- Do not stack multiple ideas with 'and'.\n"
         f"- At most 25 words.\n"
-        f"- Never say 'the passage', 'the docs', 'the documentation', or 'this example'.\n"
         f"Passage:\n{passage['text']}"
     )
     return system_prompt, user_prompt
@@ -434,21 +418,57 @@ def build_unanswerable_prompt(topic_hint: str, mode: str, style: str) -> tuple[s
         "Output ONLY a single question with no preamble, quotes, or numbering."
     )
     mode_desc = {
-        "invented_parameter": "asks about a single invented parameter, decorator option, or ConfigDict setting that does not exist",
-        "other_framework": "asks about a single feature from another framework (such as Django, Flask, Marshmallow, or SQLAlchemy) attributed to FastAPI or Pydantic",
-        "fastapi_pydantic_mixup": "asks about a single FastAPI-versus-Pydantic mix-up (such as applying a Pydantic-only mechanism as a FastAPI route option or vice versa)",
+        "invented_parameter": (
+            "asks about a single invented parameter or option on a real FastAPI or Pydantic API that does not exist"
+        ),
+        "other_framework": (
+            "asks about a single feature from another framework (such as Django, Flask, or Express) falsely attributed to FastAPI or Pydantic"
+        ),
+        "different_release": (
+            "asks about a single feature from a different release than the pinned corpus tags (FastAPI 0.168.3 and Pydantic v2.14.4), "
+            "such as a removed Pydantic v1 behavior or an unreleased option not present in those versions"
+        ),
+        "fastapi_pydantic_mixup": (
+            "asks about a single FastAPI/Pydantic mix-up (applying a FastAPI-only routing/dependency concept to Pydantic or vice versa)"
+        ),
     }[mode]
     user_prompt = (
-        f"Write ONE plausible, short developer question about FastAPI or Pydantic that is NOT answerable from standard documentation.\n"
-        f"Target failure mode: {mode_desc}.\n"
+        f"Write ONE short developer question (max 20 words) about FastAPI or Pydantic that is genuinely UNANSWERABLE from FastAPI 0.168.3 and Pydantic v2.14.4 docs.\n"
+        f"Required category: {mode_desc}.\n"
         f"Topic hint: {topic_hint}.\n"
         f"Style: {style}.\n"
         f"Strict rules:\n"
+        f"- NEVER ask a question whose answer is a real documented feature in FastAPI 0.168.3 or Pydantic v2.14.4.\n"
         f"- Ask about ONE single missing thing (do not stack ideas with 'and').\n"
-        f"- At most 20 words.\n"
-        f"- Do not say 'the passage', 'the docs', 'the documentation', 'this example', 'invented', or 'unanswerable'."
+        f"- Name FastAPI or Pydantic explicitly; at most 20 words.\n"
+        f"- NEVER say 'the function', 'the example', 'the app', 'the passage', 'the docs', 'this example', 'invented', or 'unanswerable'."
     )
     return system_prompt, user_prompt
+
+
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def _next_candidate_number(existing: list[dict[str, Any]]) -> tuple[int, set[str]]:
+    used_ids: set[str] = set()
+    max_num = 0
+    for rec in existing:
+        cid = str(rec.get("candidate_id", ""))
+        if cid:
+            used_ids.add(cid)
+            m = re.fullmatch(r"cand_(\d+)", cid)
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+    return max_num + 1, used_ids
 
 
 def generate_candidates(
@@ -465,6 +485,8 @@ def generate_candidates(
     reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     max_calls: int = MAX_CALLS_WITHOUT_CONFIRM,
+    append: bool = False,
+    seed_candidates_path: Path | None = None,
     llm_fn: Callable[..., dict[str, Any]] | None = None,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
@@ -476,6 +498,16 @@ def generate_candidates(
         f"Eligible passages (50-180w, >=60% prose, non-short, non-cluster): "
         f"total={len(eligible)} | by_source={eligible_by_source}"
     )
+
+    existing_candidates: list[dict[str, Any]] = []
+    if append:
+        if not output_path.exists() and seed_candidates_path is not None and seed_candidates_path.is_file():
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(seed_candidates_path, output_path)
+            output_fn(f"Copied seed candidates from {seed_candidates_path} to {output_path}.")
+        existing_candidates = _load_jsonl(output_path)
+
+    next_num, used_ids = _next_candidate_number(existing_candidates)
 
     rng = random.Random(seed)
     single_tasks = sample_single_passages(
@@ -567,11 +599,12 @@ def generate_candidates(
             "hard_rejected": 0,
             "hard_rejection_reasons": [],
             "flagged_count": 0,
+            "likely_answerable_count": 0,
+            "existing_kept": len(existing_candidates),
             "kept": 0,
         }
 
-        candidates: list[dict[str, Any]] = []
-        cand_num = 0
+        new_candidates: list[dict[str, Any]] = []
         for job in planned_jobs:
             cached = cache.get(job["cache_key"])
             if cached is not None:
@@ -614,9 +647,14 @@ def generate_candidates(
                 )
                 continue
 
-            cand_num += 1
+            while f"cand_{next_num:04d}" in used_ids:
+                next_num += 1
+            cid = f"cand_{next_num:04d}"
+            used_ids.add(cid)
+            next_num += 1
+
             record: dict[str, Any] = {
-                "candidate_id": f"cand_{cand_num:04d}",
+                "candidate_id": cid,
                 "question": question,
                 "suggested_qtype": job["qtype"],
                 "suggested_gold_ids": job["gold_ids"],
@@ -624,7 +662,15 @@ def generate_candidates(
                 "status": "pending",
             }
             if job["qtype"] == "unanswerable":
-                record["keyword_hits"] = keyword_search_top_k(question, passages, k=3)
+                hits = keyword_search_top_k(question, passages, k=5, include_text_top_n=2)
+                likely_ans = any(
+                    float(h.get("content_overlap", 0.0)) >= LIKELY_ANSWERABLE_OVERLAP
+                    for h in hits
+                )
+                record["keyword_hits"] = hits
+                record["likely_answerable"] = likely_ans
+                if likely_ans:
+                    usage_stats["likely_answerable_count"] += 1
             else:
                 overlap = compute_overlap_metrics(question, job["source_passage_text"])
                 record["overlap_content"] = overlap["overlap_content"]
@@ -634,25 +680,27 @@ def generate_candidates(
                     usage_stats["flagged_count"] += 1
                 record["source_passage_text"] = job["source_passage_text"]
 
-            candidates.append(record)
+            new_candidates.append(record)
 
-        usage_stats["kept"] = len(candidates)
+        usage_stats["kept"] = len(new_candidates)
+        all_candidates = existing_candidates + new_candidates if append else new_candidates
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with output_path.open("w", encoding="utf-8") as f:
-            for rec in candidates:
+            for rec in all_candidates:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
         output_fn(
-            f"Wrote {len(candidates)}/{len(planned_jobs)} candidates to {output_path} | "
+            f"Wrote {len(new_candidates)} new candidates (total {len(all_candidates)}) to {output_path} | "
             f"live_calls={usage_stats['live_calls']}, cache_hits={usage_stats['cache_hits']}, "
             f"hard_rejected={usage_stats['hard_rejected']}, overlap_flagged={usage_stats['flagged_count']}, "
+            f"likely_answerable={usage_stats['likely_answerable_count']}, "
             f"prompt_tokens={usage_stats['prompt_tokens']}, "
             f"completion_tokens={usage_stats['completion_tokens']}, "
             f"reasoning_tokens={usage_stats['reasoning_tokens']}, "
             f"total_tokens={usage_stats['total_tokens']}"
         )
-        return candidates, usage_stats
+        return new_candidates, usage_stats
     finally:
         cache.close()
 
@@ -680,9 +728,21 @@ def main() -> None:
         help="Maximum completion tokens (including reasoning) per request.",
     )
     parser.add_argument("--max-calls", type=int, default=MAX_CALLS_WITHOUT_CONFIRM, help="Prompt above N calls.")
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite --output instead of appending and preserving existing candidates.",
+    )
+    parser.add_argument(
+        "--seed-candidates",
+        default="data/candidates_test.jsonl",
+        help="Fallback seed file copied to --output if --output does not exist when appending.",
+    )
     args = parser.parse_args()
 
     reasoning_effort = None if args.reasoning_effort.lower() == "none" else args.reasoning_effort
+    append = not args.overwrite
+    seed_path = Path(args.seed_candidates) if args.seed_candidates else None
     generate_candidates(
         corpus_path=Path(args.corpus),
         output_path=Path(args.output),
@@ -696,6 +756,8 @@ def main() -> None:
         reasoning_effort=reasoning_effort,
         max_tokens=args.max_tokens,
         max_calls=args.max_calls,
+        append=append,
+        seed_candidates_path=seed_path,
     )
 
 

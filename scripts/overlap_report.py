@@ -111,7 +111,7 @@ def main() -> None:
         output_path=Path(args.output),
     )
     print(f"Questions with gold passages: {summary['total_with_gold']}")
-    print(f"Flagged (run>=5 or overlap>0.70): {summary['flagged_count']}")
+    print(f"Flagged (run>=5): {summary['flagged_count']}")
     print(f"overlap_content distribution:    {summary['overlap_content']}")
     print(f"longest_shared_run distribution: {summary['longest_shared_run']}")
     print(f"Saved per-question report to {args.output}")

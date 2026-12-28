@@ -26,6 +26,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
+from verirag.data.overlap import bm25_search_top_k
 from verirag.data.questions import (
     PRE_SPLIT_VALUE,
     VALID_QTYPES,
@@ -478,15 +479,24 @@ def _display_candidate_for_review(
 
     hits = cand.get("keyword_hits") or []
     if qtype == "unanswerable" or hits:
-        output_fn("--- Top Keyword Hits in Corpus ---")
+        if "likely_answerable" in cand:
+            output_fn(f"likely_answerable: {cand.get('likely_answerable')}")
+        output_fn("--- Top BM25 Keyword Hits in Corpus ---")
         if not hits:
             output_fn("  (no keyword hits)")
         for idx, hit in enumerate(hits, 1):
             hid = hit["id"]
             if hid in by_id:
-                output_fn(format_passage_summary(by_id[hid], index=idx) + f" [score={hit.get('score')}]")
+                output_fn(
+                    format_passage_summary(by_id[hid], index=idx)
+                    + f" [score={hit.get('score')}, overlap={hit.get('content_overlap')}]"
+                )
             else:
                 output_fn(f"[{idx}] {hid} (score={hit.get('score')}) - {hit.get('title')}")
+            if idx <= 2:
+                hit_text = hit.get("text") or (by_id[hid]["text"] if hid in by_id else None)
+                if hit_text:
+                    output_fn(f"    Full text (top {idx}): {hit_text}")
 
 
 def run_review_session(
@@ -524,6 +534,7 @@ def run_review_session(
         qtype = str(cand.get("suggested_qtype", "single"))
         gold_ids = list(cand.get("suggested_gold_ids", []))
         answerable = qtype != "unanswerable"
+        suggested_alt_gold_ids: list[str] = list(cand.get("suggested_alt_gold_ids", []))
 
         while True:
             _display_candidate_for_review(
@@ -555,6 +566,26 @@ def run_review_session(
                 new_q = input_fn("New question text: ").strip()
                 if new_q:
                     question_text = new_q
+                    bm25_hits = bm25_search_top_k(question_text, passages, k=5)
+                    suggested_alt_gold_ids = [h["id"] for h in bm25_hits]
+                    cand["suggested_alt_gold_ids"] = list(suggested_alt_gold_ids)
+                    output_fn("--- Top 5 BM25 Similar Passages for Edited Question ---")
+                    for rank, h in enumerate(bm25_hits, 1):
+                        hid = h["id"]
+                        p = by_id[hid]
+                        output_fn(
+                            format_passage_summary(p, index=rank)
+                            + f" [bm25={h['score']}, overlap={h['content_overlap']}]"
+                        )
+                        if hid in gold_ids:
+                            output_fn(f"    ({hid} is already in gold_ids)")
+                            continue
+                        confirm = input_fn(
+                            f"Add [{rank}] {hid} as an alternate gold ID? [y/N]: "
+                        ).strip().lower()
+                        if confirm in ("y", "yes"):
+                            gold_ids.append(hid)
+                            output_fn(f"    Added {hid} to gold_ids.")
                 continue
             if action == "t":
                 new_qt = _step2_select_qtype(input_fn=input_fn, output_fn=output_fn)
@@ -590,6 +621,8 @@ def run_review_session(
                 }
                 if question_text != original_question:
                     record["draft_question"] = original_question
+                if suggested_alt_gold_ids:
+                    record["suggested_alt_gold_ids"] = list(suggested_alt_gold_ids)
                 errors = validate_question(
                     record,
                     valid_passage_ids=valid_ids,
