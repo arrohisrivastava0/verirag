@@ -43,8 +43,8 @@ from verirag.data.questions import load_corpus, load_questions  # noqa: E402
 JUDGE_MODEL = "openai/gpt-oss-120b"
 JUDGE_REASONING_EFFORT = "medium"
 JUDGE_TEMPERATURE = 0.0
-JUDGE_MAX_TOKENS = 1024
-DEFAULT_CACHE_DB = Path("output/cache/groq_cache.sqlite")
+JUDGE_MAX_TOKENS = 2048
+DEFAULT_CACHE_DB = Path("data/llm_cache.sqlite")
 CONFIDENCE_THRESHOLD = 0.70
 MAX_REWRITE_SHARED_RUN = 5
 MAX_UNANSWERABLE_WORDS = 19  # strictly under 20 words
@@ -431,14 +431,46 @@ def build_unanswerable_judge_prompt(
     return system_prompt, user_prompt
 
 
+def build_unanswerable_shorten_prompt(
+    candidate: dict[str, Any],
+    top_passages: list[dict[str, Any]],
+) -> tuple[str, str]:
+    """Ask judge once for a shorter (<20 words) version keeping the same missing thing."""
+    passage_blocks = [
+        f"--- PASSAGE {p['id']} (title: {p.get('title', '')}) ---\n{p.get('text', '')}"
+        for p in top_passages
+    ]
+    passages_str = "\n\n".join(passage_blocks)
+    system_prompt = (
+        "You are a strict RAG evaluation curator for FastAPI and Pydantic technical documentation. "
+        "Rewrite the over-long unanswerable question to be concise (strictly under 20 words) while keeping "
+        "the exact same single missing parameter, feature, or behavior. Return valid JSON ONLY."
+    )
+    user_prompt = (
+        f"Candidate ID: {candidate['candidate_id']}\n"
+        f"Original question ({len(str(candidate['question']).split())} words): {candidate['question']}\n\n"
+        f"Top 10 BM25 passages:\n{passages_str}\n\n"
+        "Respond with a single JSON object with keys:\n"
+        '- "shorter_question": string (concise natural question STRICTLY UNDER 20 words preserving the exact same single missing concept/identifier)\n'
+        '- "answers_any": boolean (true if ANY passage above answers the shorter question fully OR partially)\n'
+        '- "answering_passages": object mapping passage_id to "full" or "partial" for any passage that answers\n'
+        '- "is_natural": boolean (true if the shorter question is natural and coherent)\n'
+        '- "confidence": number between 0.0 and 1.0\n'
+        '- "reason": short explanation string\n'
+    )
+    return system_prompt, user_prompt
+
+
 def evaluate_answerable_decision(
     candidate: dict[str, Any],
     judge_obj: dict[str, Any],
     corpus_by_id: dict[str, dict[str, Any]],
     corpus_prose_idents: set[str],
+    orig_draft_question: str | None = None,
 ) -> dict[str, Any]:
     """Apply judge assessments + deterministic post-checks to produce answerable triage fields."""
-    orig_q = str(candidate["question"]).strip()
+    orig_q = (orig_draft_question if orig_draft_question is not None else str(candidate["question"])).strip()
+    eval_q = str(candidate["question"]).strip()
     suggested_gold_ids = [str(x) for x in candidate.get("suggested_gold_ids", [])]
     assessments_raw = judge_obj.get("passage_assessments") or {}
     assessments: dict[str, str] = {
@@ -456,14 +488,18 @@ def evaluate_answerable_decision(
         if label == "full" and pid not in auto_gold_ids:
             auto_gold_ids.append(pid)
 
+    suggested_set = set(suggested_gold_ids)
+    extra_gold_ids = [pid for pid in auto_gold_ids if pid not in suggested_set]
+    missing_suggested = [pid for pid in suggested_gold_ids if pid not in set(auto_gold_ids)]
+
     confidence = float(judge_obj.get("confidence", 0.0))
     understandable = bool(judge_obj.get("understandable_without_passage", False))
     names_feature = bool(judge_obj.get("names_library_or_feature", False))
     rewrite_raw = str(judge_obj.get("rewritten_question") or "").strip()
     judge_reason = str(judge_obj.get("reason") or "").strip()
 
-    has_rewrite = bool(rewrite_raw) and rewrite_raw.lower() != orig_q.lower()
-    final_q = rewrite_raw if has_rewrite else orig_q
+    final_q = rewrite_raw if rewrite_raw else eval_q
+    is_edited = final_q.lower() != orig_q.lower()
 
     rejection_reasons: list[str] = []
     uncertain_reasons: list[str] = []
@@ -483,7 +519,7 @@ def evaluate_answerable_decision(
     check_passages = gold_passages or [corpus_by_id[pid] for pid in suggested_gold_ids if pid in corpus_by_id]
     gold_texts = [str(p.get("text", "")) for p in check_passages]
 
-    # Post-checks on final/rewritten question
+    # Post-checks on final wording
     if len(final_q.split()) > MAX_QUESTION_WORDS:
         rejection_reasons.append(f"over_{MAX_QUESTION_WORDS}_words")
     for meta in find_meta_mentions(final_q):
@@ -495,11 +531,11 @@ def evaluate_answerable_decision(
         if overlap["longest_shared_run"] >= MAX_REWRITE_SHARED_RUN:
             rejection_reasons.append(f"rewrite_shared_run_{overlap['longest_shared_run']}")
 
-    # Uncertainty checks
+    # Uncertainty checks: only when confidence < 0.7 OR suggested gold not rated 'full'
     if confidence < CONFIDENCE_THRESHOLD:
         uncertain_reasons.append(f"low_confidence:{confidence:.2f}")
-    if suggested_gold_ids and auto_gold_ids and set(auto_gold_ids) != set(suggested_gold_ids):
-        uncertain_reasons.append("judge_disagrees_with_suggested_gold")
+    if suggested_gold_ids and auto_gold_ids and missing_suggested:
+        uncertain_reasons.append("suggested_gold_not_full")
     elif suggested_gold_ids and not auto_gold_ids and any(assessments.get(p) == "partial" for p in suggested_gold_ids):
         if confidence < CONFIDENCE_THRESHOLD:
             uncertain_reasons.append("suggested_gold_only_partial")
@@ -511,7 +547,7 @@ def evaluate_answerable_decision(
     elif uncertain_reasons:
         auto_decision = "uncertain"
         auto_reason = "; ".join(uncertain_reasons)
-    elif has_rewrite:
+    elif is_edited:
         auto_decision = "edit_accept"
         auto_reason = judge_reason or "Accepted with rewrite"
     else:
@@ -520,11 +556,12 @@ def evaluate_answerable_decision(
 
     return {
         "question": final_q,
-        "rewritten_question": rewrite_raw or None,
+        "rewritten_question": (rewrite_raw or (final_q if is_edited else None)),
         "auto_decision": auto_decision,
         "auto_reason": auto_reason,
         "rejection_reasons": rejection_reasons,
         "auto_gold_ids": auto_gold_ids,
+        "extra_gold_ids": extra_gold_ids,
         "confidence": confidence,
     }
 
@@ -535,9 +572,12 @@ def evaluate_unanswerable_decision(
     corpus_text_lower: str,
     accepted_questions: list[str],
     api_param_counts: Counter[str],
+    orig_draft_question: str | None = None,
 ) -> dict[str, Any]:
     """Apply judge output + corpus/duplicate/cap gates to unanswerable candidates."""
+    orig_q = (orig_draft_question if orig_draft_question is not None else str(candidate["question"])).strip()
     q = str(candidate["question"]).strip()
+    is_edited = q.lower() != orig_q.lower()
     confidence = float(judge_obj.get("confidence", 0.0))
     answers_any = bool(judge_obj.get("answers_any", True))
     answering_map = judge_obj.get("answering_passages") or {}
@@ -588,17 +628,21 @@ def evaluate_unanswerable_decision(
     elif uncertain_reasons:
         auto_decision = "uncertain"
         auto_reason = "; ".join(uncertain_reasons)
+    elif is_edited:
+        auto_decision = "edit_accept"
+        auto_reason = judge_reason or "Verified shorter unanswerable"
     else:
         auto_decision = "accept"
         auto_reason = judge_reason or "Verified unanswerable"
 
     return {
         "question": q,
-        "rewritten_question": None,
+        "rewritten_question": q if is_edited else None,
         "auto_decision": auto_decision,
         "auto_reason": auto_reason,
         "rejection_reasons": rejection_reasons,
         "auto_gold_ids": [],
+        "extra_gold_ids": [],
         "confidence": confidence,
     }
 
@@ -632,6 +676,70 @@ def _collect_existing_unanswerable_state(
     return accepted_questions, api_param_counts
 
 
+def _execute_cached_judge(
+    cache: SQLiteLLMCache,
+    caller: Callable[..., dict[str, Any]],
+    api_key: str,
+    env_path: Path,
+    model: str,
+    temperature: float,
+    reasoning_effort: str | None,
+    max_tokens: int,
+    sys_p: str,
+    usr_p: str,
+    stats: dict[str, Any],
+    llm_fn: Callable[..., dict[str, Any]] | None,
+    sleep_fn: Callable[[float], None],
+) -> tuple[dict[str, Any], bool, str]:
+    """Run judge call with SQLite cache lookup and Retry-After backoff."""
+    ckey = cache.make_key(
+        model,
+        temperature,
+        sys_p,
+        usr_p,
+        reasoning_effort=reasoning_effort,
+        max_tokens=max_tokens,
+    )
+    cached = cache.get(ckey)
+    if cached is not None:
+        stats["cache_hits"] += 1
+        res = cached
+        cache_hit = True
+    else:
+        if not api_key and llm_fn is None:
+            api_key = get_groq_api_key(env_path)
+        res = call_judge_with_backoff(
+            caller=caller,
+            api_key=api_key,
+            model=model,
+            system_prompt=sys_p,
+            user_prompt=usr_p,
+            temperature=temperature,
+            reasoning_effort=reasoning_effort,
+            max_tokens=max_tokens,
+            sleep_fn=sleep_fn,
+        )
+        cache.put(
+            cache_key=ckey,
+            model=model,
+            system_prompt=sys_p,
+            user_prompt=usr_p,
+            response_text=res["response_text"],
+            prompt_tokens=res.get("prompt_tokens", 0),
+            completion_tokens=res.get("completion_tokens", 0),
+            total_tokens=res.get("total_tokens", 0),
+            reasoning_tokens=res.get("reasoning_tokens", 0),
+        )
+        stats["live_calls"] += 1
+        cache_hit = False
+
+    stats["prompt_tokens"] += int(res.get("prompt_tokens", 0))
+    stats["completion_tokens"] += int(res.get("completion_tokens", 0))
+    stats["reasoning_tokens"] += int(res.get("reasoning_tokens", 0))
+    stats["total_tokens"] += int(res.get("total_tokens", 0))
+    return res, cache_hit, api_key
+
+
 def run_auto_triage(
     candidates_path: Path = Path("data/candidates.jsonl"),
     triage_path: Path = Path("data/triage.jsonl"),
@@ -644,6 +752,7 @@ def run_auto_triage(
     temperature: float = JUDGE_TEMPERATURE,
     max_tokens: int = JUDGE_MAX_TOKENS,
     limit: int | None = None,
+    qtype_filter: str | None = None,
     llm_fn: Callable[..., dict[str, Any]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -657,7 +766,9 @@ def run_auto_triage(
     pending = [
         c
         for c in candidates
-        if c.get("status") == "pending" and str(c.get("candidate_id")) not in done_ids
+        if c.get("status") == "pending"
+        and str(c.get("candidate_id")) not in done_ids
+        and (qtype_filter is None or str(c.get("suggested_qtype", "")) == qtype_filter)
     ]
     if limit is not None:
         pending = pending[:limit]
@@ -689,106 +800,156 @@ def run_auto_triage(
     try:
         for cand in pending:
             cid = str(cand["candidate_id"])
+            orig_q = str(cand["question"]).strip()
             qtype = str(cand.get("suggested_qtype", "single"))
             suggested_gold = [str(x) for x in cand.get("suggested_gold_ids", [])]
+            call_records: list[tuple[dict[str, Any], bool]] = []
 
             if qtype == "unanswerable":
-                top10 = bm25_search_top_k(
-                    str(cand["question"]), passages, k=10, include_text_top_n=10
-                )
+                top10 = bm25_search_top_k(orig_q, passages, k=10, include_text_top_n=10)
                 top10_full = [corpus_by_id[h["id"]] for h in top10 if h["id"] in corpus_by_id]
                 sys_p, usr_p = build_unanswerable_judge_prompt(cand, top10_full)
+                cand_passages = []
             else:
-                bm25_top8 = bm25_search_top_k(
-                    str(cand["question"]), passages, k=8, include_text_top_n=8
-                )
+                bm25_top8 = bm25_search_top_k(orig_q, passages, k=8, include_text_top_n=8)
                 seen_pids: set[str] = set()
-                cand_passages: list[dict[str, Any]] = []
+                cand_passages = []
                 for pid in suggested_gold + [h["id"] for h in bm25_top8]:
                     if pid in corpus_by_id and pid not in seen_pids:
                         seen_pids.add(pid)
                         cand_passages.append(corpus_by_id[pid])
+                top10_full = []
                 sys_p, usr_p = build_answerable_judge_prompt(cand, cand_passages, suggested_gold)
 
-            ckey = cache.make_key(
-                model,
-                temperature,
-                sys_p,
-                usr_p,
-                reasoning_effort=reasoning_effort,
-                max_tokens=max_tokens,
-            )
-            cached = cache.get(ckey)
-            cache_hit = cached is not None
-            if cache_hit:
-                res = cached
-                stats["cache_hits"] += 1
-            else:
-                if not api_key and llm_fn is None:
-                    api_key = get_groq_api_key(env_path)
-                try:
-                    res = call_judge_with_backoff(
-                        caller=caller,
-                        api_key=api_key,
-                        model=model,
-                        system_prompt=sys_p,
-                        user_prompt=usr_p,
-                        temperature=temperature,
-                        reasoning_effort=reasoning_effort,
-                        max_tokens=max_tokens,
-                        sleep_fn=sleep_fn,
-                    )
-                except DailyQuotaExceededError:
-                    stats["stopped_on_quota"] = True
-                    print(
-                        f"Daily Groq quota reached after triaging {stats['processed']} new candidate(s). "
-                        f"Progress saved to {triage_path}. Resume with:\n  {stats['resume_command']}"
-                    )
-                    break
-
-                cache.put(
-                    cache_key=ckey,
-                    model=model,
-                    system_prompt=sys_p,
-                    user_prompt=usr_p,
-                    response_text=res["response_text"],
-                    prompt_tokens=res.get("prompt_tokens", 0),
-                    completion_tokens=res.get("completion_tokens", 0),
-                    total_tokens=res.get("total_tokens", 0),
-                    reasoning_tokens=res.get("reasoning_tokens", 0),
+            try:
+                res1, hit1, api_key = _execute_cached_judge(
+                    cache, caller, api_key, env_path, model, temperature,
+                    reasoning_effort, max_tokens, sys_p, usr_p, stats, llm_fn, sleep_fn,
                 )
-                stats["live_calls"] += 1
-
-            stats["prompt_tokens"] += int(res.get("prompt_tokens", 0))
-            stats["completion_tokens"] += int(res.get("completion_tokens", 0))
-            stats["reasoning_tokens"] += int(res.get("reasoning_tokens", 0))
-            stats["total_tokens"] += int(res.get("total_tokens", 0))
+            except DailyQuotaExceededError:
+                stats["stopped_on_quota"] = True
+                print(
+                    f"Daily Groq quota reached after triaging {stats['processed']} new candidate(s). "
+                    f"Progress saved to {triage_path}. Resume with:\n  {stats['resume_command']}"
+                )
+                break
+            call_records.append((res1, hit1))
 
             try:
-                judge_obj = parse_json_object(str(res.get("response_text", "")))
+                judge_obj = parse_json_object(str(res1.get("response_text", "")))
                 parse_err = None
             except ValueError as exc:
                 judge_obj = {}
                 parse_err = str(exc)
 
+            followup_judge_obj: dict[str, Any] | None = None
+
             if parse_err is not None:
                 outcome = {
-                    "question": str(cand["question"]).strip(),
+                    "question": orig_q,
                     "rewritten_question": None,
                     "auto_decision": "uncertain",
                     "auto_reason": f"judge_json_parse_error: {parse_err}",
                     "rejection_reasons": [],
                     "auto_gold_ids": [],
+                    "extra_gold_ids": [],
                     "confidence": 0.0,
                 }
             elif qtype == "unanswerable":
-                outcome = evaluate_unanswerable_decision(
-                    cand, judge_obj, corpus_text_lower, accepted_questions, api_param_counts
+                answering_map = judge_obj.get("answering_passages") or {}
+                answered = bool(judge_obj.get("answers_any", True)) or any(
+                    str(v).lower() in ("full", "partial") for v in answering_map.values()
                 )
+                if len(orig_q.split()) > MAX_UNANSWERABLE_WORDS and not answered:
+                    sys_s, usr_s = build_unanswerable_shorten_prompt(cand, top10_full)
+                    try:
+                        res2, hit2, api_key = _execute_cached_judge(
+                            cache, caller, api_key, env_path, model, temperature,
+                            reasoning_effort, max_tokens, sys_s, usr_s, stats, llm_fn, sleep_fn,
+                        )
+                    except DailyQuotaExceededError:
+                        stats["stopped_on_quota"] = True
+                        print(
+                            f"Daily Groq quota reached after triaging {stats['processed']} new candidate(s). "
+                            f"Progress saved to {triage_path}. Resume with:\n  {stats['resume_command']}"
+                        )
+                        break
+                    call_records.append((res2, hit2))
+                    try:
+                        judge_obj_2 = parse_json_object(str(res2.get("response_text", "")))
+                        followup_judge_obj = judge_obj_2
+                        shorter_q = str(judge_obj_2.get("shorter_question") or "").strip()
+                        cand_short = {**cand, "question": shorter_q or orig_q}
+                        outcome = evaluate_unanswerable_decision(
+                            cand_short,
+                            judge_obj_2,
+                            corpus_text_lower,
+                            accepted_questions,
+                            api_param_counts,
+                            orig_draft_question=orig_q,
+                        )
+                    except ValueError as exc2:
+                        outcome = {
+                            "question": orig_q,
+                            "rewritten_question": None,
+                            "auto_decision": "uncertain",
+                            "auto_reason": f"judge_shorten_json_parse_error: {exc2}",
+                            "rejection_reasons": [],
+                            "auto_gold_ids": [],
+                            "extra_gold_ids": [],
+                            "confidence": 0.0,
+                        }
+                else:
+                    outcome = evaluate_unanswerable_decision(
+                        cand, judge_obj, corpus_text_lower, accepted_questions, api_param_counts
+                    )
             else:
-                outcome = evaluate_answerable_decision(
-                    cand, judge_obj, corpus_by_id, corpus_prose_idents
-                )
+                eval_cand = cand
+                eval_judge = judge_obj
+                if not bool(judge_obj.get("understandable_without_passage", False)):
+                    rewrite_1 = str(judge_obj.get("rewritten_question") or "").strip()
+                    if rewrite_1 and rewrite_1.lower() != orig_q.lower():
+                        sys_r, usr_r = build_answerable_judge_prompt(
+                            {**cand, "question": rewrite_1}, cand_passages, suggested_gold
+                        )
+                        try:
+                            res2, hit2, api_key = _execute_cached_judge(
+                                cache, caller, api_key, env_path, model, temperature,
+                                reasoning_effort, max_tokens, sys_r, usr_r, stats, llm_fn, sleep_fn,
+                            )
+                        except DailyQuotaExceededError:
+                            stats["stopped_on_quota"] = True
+                            print(
+                                f"Daily Groq quota reached after triaging {stats['processed']} new candidate(s). "
+                                f"Progress saved to {triage_path}. Resume with:\n  {stats['resume_command']}"
+                            )
+                            break
+                        call_records.append((res2, hit2))
+                        try:
+                            judge_obj_2 = parse_json_object(str(res2.get("response_text", "")))
+                            followup_judge_obj = judge_obj_2
+                            eval_cand = {**cand, "question": rewrite_1}
+                            eval_judge = judge_obj_2
+                        except ValueError as exc2:
+                            outcome = {
+                                "question": rewrite_1,
+                                "rewritten_question": rewrite_1,
+                                "auto_decision": "uncertain",
+                                "auto_reason": f"judge_rewrite_recheck_parse_error: {exc2}",
+                                "rejection_reasons": [],
+                                "auto_gold_ids": [],
+                                "extra_gold_ids": [],
+                                "confidence": 0.0,
+                            }
+                            eval_judge = None
+                if eval_judge is not None:
+                    outcome = evaluate_answerable_decision(
+                        eval_cand,
+                        eval_judge,
+                        corpus_by_id,
+                        corpus_prose_idents,
+                        orig_draft_question=orig_q,
+                    )
 
             if outcome["auto_decision"] in ("accept", "edit_accept"):
                 accepted_questions.append(outcome["question"])
@@ -799,13 +960,14 @@ def run_auto_triage(
             gold_for_source = outcome["auto_gold_ids"] or suggested_gold
             triage_record: dict[str, Any] = {
                 "candidate_id": cid,
-                "draft_question": str(cand["question"]).strip(),
+                "draft_question": orig_q,
                 "question": outcome["question"],
                 "rewritten_question": outcome["rewritten_question"],
                 "qtype": qtype,
                 "suggested_qtype": qtype,
                 "suggested_gold_ids": suggested_gold,
                 "auto_gold_ids": outcome["auto_gold_ids"],
+                "extra_gold_ids": outcome.get("extra_gold_ids", []),
                 "auto_decision": outcome["auto_decision"],
                 "auto_reason": outcome["auto_reason"],
                 "rejection_reasons": outcome["rejection_reasons"],
@@ -813,13 +975,14 @@ def run_auto_triage(
                 "source": infer_source_label(gold_for_source, corpus_by_id, outcome["question"]),
                 "category": cand.get("category"),
                 "judge_model": model,
-                "judge_output": judge_obj,
+                "judge_output": followup_judge_obj if followup_judge_obj is not None else judge_obj,
                 "token_usage": {
-                    "prompt_tokens": int(res.get("prompt_tokens", 0)),
-                    "completion_tokens": int(res.get("completion_tokens", 0)),
-                    "reasoning_tokens": int(res.get("reasoning_tokens", 0)),
-                    "total_tokens": int(res.get("total_tokens", 0)),
-                    "cache_hit": cache_hit,
+                    "prompt_tokens": sum(int(r.get("prompt_tokens", 0)) for r, _ in call_records),
+                    "completion_tokens": sum(int(r.get("completion_tokens", 0)) for r, _ in call_records),
+                    "reasoning_tokens": sum(int(r.get("reasoning_tokens", 0)) for r, _ in call_records),
+                    "total_tokens": sum(int(r.get("total_tokens", 0)) for r, _ in call_records),
+                    "cache_hit": all(hit for _, hit in call_records) if call_records else False,
+                    "calls": len(call_records),
                 },
                 "triaged_at": datetime.now(timezone.utc).isoformat(),
             }
@@ -843,6 +1006,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--env", type=Path, default=Path(".env"))
     parser.add_argument("--model", default=JUDGE_MODEL)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--qtype", default=None, help="Optional suggested_qtype filter (e.g. unanswerable).")
     args = parser.parse_args(argv)
 
     summary = run_auto_triage(
@@ -854,6 +1018,7 @@ def main(argv: list[str] | None = None) -> None:
         env_path=args.env,
         model=args.model,
         limit=args.limit,
+        qtype_filter=args.qtype,
     )
     print(json.dumps(summary, indent=2))
 

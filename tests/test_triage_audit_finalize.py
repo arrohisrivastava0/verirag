@@ -710,3 +710,200 @@ def test_audit_cli_report_and_finalize_gate(tmp_path: Path) -> None:
     assert fin_forced["force_reason"] == "Audit pilot override"
     forced_qs = load_questions(q_force)
     assert all(r.get("force_reason") == "Audit pilot override" for r in forced_qs[11:])
+
+
+def test_auto_triage_extra_gold_understandability_recheck_and_unans_shorten(tmp_path: Path) -> None:
+    corpus_path = _make_corpus(tmp_path)
+    questions_path = tmp_path / "questions.jsonl"
+    questions_path.write_text("", encoding="utf-8")
+    triage_path = tmp_path / "triage.jsonl"
+    cache_db = tmp_path / "cache.sqlite"
+    candidates_path = tmp_path / "candidates.jsonl"
+
+    candidates = [
+        # 1. Suggested gold is full AND extra gold is full -> accept/edit_accept (NOT uncertain), record extra_gold_ids
+        {
+            "candidate_id": "cand_extra",
+            "question": "How does FastAPI handle Depends and Sub-dependencies?",
+            "suggested_qtype": "single",
+            "suggested_gold_ids": ["fastapi/tutorial/depends::0"],
+            "status": "pending",
+        },
+        # 2. First call says understandable=False -> re-ask with rewrite -> second call passes -> edit_accept
+        {
+            "candidate_id": "cand_reask_ok",
+            "question": "How is extra configured?",
+            "suggested_qtype": "single",
+            "suggested_gold_ids": ["pydantic/concepts/config::0"],
+            "status": "pending",
+        },
+        # 3. First call says understandable=False -> re-ask with rewrite -> second call still False -> reject
+        {
+            "candidate_id": "cand_reask_fail",
+            "question": "How does it configure things?",
+            "suggested_qtype": "single",
+            "suggested_gold_ids": ["pydantic/concepts/config::1"],
+            "status": "pending",
+        },
+        # 4. Unanswerable over 20 words -> judge asked once for shorter version (<20 words) -> edit_accept
+        {
+            "candidate_id": "cand_short_ok",
+            "question": (
+                "How can you configure a FastAPI Pydantic Query parameter to enable the custom "
+                "`allow_uuid` validation flag inside `ConfigDict` so that non UUID values fail validation automatically?"
+            ),
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "category": "invented_parameter",
+            "status": "pending",
+        },
+        # 5. Unanswerable over 20 words -> judge's shorter version is STILL >= 20 words -> reject
+        {
+            "candidate_id": "cand_short_fail",
+            "question": (
+                "Can you configure Pydantic BaseModel to accept a nonexistent `ghost_flag` parameter "
+                "across nested settings models during FastAPI startup and dependency validation steps?"
+            ),
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "category": "invented_parameter",
+            "status": "pending",
+        },
+    ]
+    _write_jsonl(candidates_path, candidates)
+
+    def mock_llm(**kwargs: Any) -> dict[str, Any]:
+        usr_p = kwargs["user_prompt"]
+        if "Candidate ID: cand_extra\n" in usr_p:
+            return _judge_reply(
+                {
+                    "understandable_without_passage": True,
+                    "names_library_or_feature": True,
+                    "passage_assessments": {
+                        "fastapi/tutorial/depends::0": "full",
+                        "fastapi/tutorial/depends::1": "full",
+                    },
+                    "rewritten_question": "How does FastAPI resolve Depends and sub-dependencies?",
+                    "confidence": 0.94,
+                    "reason": "Both passages fully answer.",
+                }
+            )
+        if "Candidate ID: cand_reask_ok\n" in usr_p:
+            if "Candidate question: How is extra configured?" in usr_p:
+                return _judge_reply(
+                    {
+                        "understandable_without_passage": False,
+                        "names_library_or_feature": False,
+                        "passage_assessments": {"pydantic/concepts/config::0": "full"},
+                        "rewritten_question": "How does Pydantic ConfigDict forbid unknown input fields?",
+                        "confidence": 0.90,
+                        "reason": "Needs library context.",
+                    }
+                )
+            return _judge_reply(
+                {
+                    "understandable_without_passage": True,
+                    "names_library_or_feature": True,
+                    "passage_assessments": {"pydantic/concepts/config::0": "full"},
+                    "rewritten_question": "How does Pydantic ConfigDict forbid unknown input fields?",
+                    "confidence": 0.93,
+                    "reason": "Self-contained after rewrite.",
+                }
+            )
+        if "Candidate ID: cand_reask_fail\n" in usr_p:
+            if "Candidate question: How does it configure things?" in usr_p:
+                return _judge_reply(
+                    {
+                        "understandable_without_passage": False,
+                        "names_library_or_feature": False,
+                        "passage_assessments": {"pydantic/concepts/config::1": "full"},
+                        "rewritten_question": "How does this configure strict mode?",
+                        "confidence": 0.85,
+                        "reason": "Pronoun unclear.",
+                    }
+                )
+            return _judge_reply(
+                {
+                    "understandable_without_passage": False,
+                    "names_library_or_feature": True,
+                    "passage_assessments": {"pydantic/concepts/config::1": "full"},
+                    "rewritten_question": "How does this configure strict mode?",
+                    "confidence": 0.82,
+                    "reason": "Still vague.",
+                }
+            )
+        if "Candidate ID: cand_short_ok\n" in usr_p:
+            if "shorter_question" in usr_p:
+                return _judge_reply(
+                    {
+                        "shorter_question": "Does Pydantic ConfigDict support an `allow_uuid` flag for query validation?",
+                        "answers_any": False,
+                        "answering_passages": {},
+                        "is_natural": True,
+                        "confidence": 0.95,
+                        "reason": "Concise unanswerable.",
+                    }
+                )
+            return _judge_reply(
+                {
+                    "answers_any": False,
+                    "answering_passages": {},
+                    "is_natural": True,
+                    "confidence": 0.96,
+                    "reason": "allow_uuid not documented.",
+                }
+            )
+        if "Candidate ID: cand_short_fail\n" in usr_p:
+            if "shorter_question" in usr_p:
+                return _judge_reply(
+                    {
+                        "shorter_question": (
+                            "Can you configure Pydantic BaseModel to support a nonexistent `ghost_flag` parameter "
+                            "across nested settings models during FastAPI startup validation checks in Python?"
+                        ),
+                        "answers_any": False,
+                        "answering_passages": {},
+                        "is_natural": True,
+                        "confidence": 0.90,
+                        "reason": "Still long.",
+                    }
+                )
+            return _judge_reply(
+                {
+                    "answers_any": False,
+                    "answering_passages": {},
+                    "is_natural": True,
+                    "confidence": 0.91,
+                    "reason": "Not documented.",
+                }
+            )
+        raise AssertionError(f"Unexpected prompt: {usr_p[:120]}")
+
+    summary = auto_triage.run_auto_triage(
+        candidates_path=candidates_path,
+        triage_path=triage_path,
+        corpus_path=corpus_path,
+        questions_path=questions_path,
+        cache_db_path=cache_db,
+        llm_fn=mock_llm,
+    )
+    assert summary["processed"] == 5
+    # 1 call for cand_extra + 2 each for cand_reask_ok, cand_reask_fail, cand_short_ok, cand_short_fail = 9 calls
+    assert summary["live_calls"] == 9
+
+    triaged = {r["candidate_id"]: r for r in auto_triage.load_jsonl(triage_path)}
+    assert triaged["cand_extra"]["auto_decision"] == "edit_accept"
+    assert triaged["cand_extra"]["auto_gold_ids"] == ["fastapi/tutorial/depends::0", "fastapi/tutorial/depends::1"]
+    assert triaged["cand_extra"]["extra_gold_ids"] == ["fastapi/tutorial/depends::1"]
+
+    assert triaged["cand_reask_ok"]["auto_decision"] == "edit_accept"
+    assert triaged["cand_reask_ok"]["question"] == "How does Pydantic ConfigDict forbid unknown input fields?"
+
+    assert triaged["cand_reask_fail"]["auto_decision"] == "reject"
+    assert "not_understandable_without_passage" in triaged["cand_reask_fail"]["rejection_reasons"]
+
+    assert triaged["cand_short_ok"]["auto_decision"] == "edit_accept"
+    assert len(triaged["cand_short_ok"]["question"].split()) < 20
+
+    assert triaged["cand_short_fail"]["auto_decision"] == "reject"
+    assert "not_under_20_words" in triaged["cand_short_fail"]["rejection_reasons"]
