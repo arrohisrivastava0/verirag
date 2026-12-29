@@ -133,6 +133,7 @@ def test_schema_missing_fields_and_split_validation_modes() -> None:
         "gold_ids": ["pydantic/concepts/config::4"],
         "split": "unassigned",
         "qtype": "paraphrase",
+        "origin": "llm_curated",
     }
     valid_ids = {"pydantic/concepts/config::4"}
     assert validate_annotation_questions([unassigned_rec], valid_passage_ids=valid_ids) == []

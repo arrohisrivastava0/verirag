@@ -6,6 +6,7 @@ __pycache__/
 !/data/questions.jsonl
 !/data/dup_clusters.json
 !/data/README.md
+data/questions_*proposed.jsonl
 *.egg-info/
 *.sqlite
 .ipynb_checkpoints/

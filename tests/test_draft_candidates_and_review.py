@@ -888,3 +888,202 @@ def test_review_mode_bm25_suggestions_after_edit_and_draft_question(tmp_path: Pa
 
     passages = [json.loads(l) for l in corpus_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     assert validate_annotation_questions(qs, valid_passage_ids={p["id"] for p in passages}) == []
+
+
+def test_batch_review_packet_and_apply_decisions_non_destructive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    corpus_path = _mock_corpus_file(tmp_path)
+    questions_path = tmp_path / "questions.jsonl"
+    candidates_path = tmp_path / "candidates.jsonl"
+    packet_path = tmp_path / "batch_packet.jsonl"
+    decisions_path = tmp_path / "decisions.jsonl"
+    proposed_path = tmp_path / "questions_proposed.jsonl"
+
+    existing_q = {
+        "qid": "q0001",
+        "question": "Existing approved question?",
+        "answerable": True,
+        "gold_ids": ["fastapi/page_0::0"],
+        "split": "unassigned",
+        "qtype": "single",
+        "origin": "human",
+    }
+    questions_path.write_text(json.dumps(existing_q) + "\n", encoding="utf-8")
+
+    candidates = [
+        {
+            "candidate_id": "cand_0001",
+            "question": "Already accepted candidate?",
+            "suggested_qtype": "single",
+            "suggested_gold_ids": ["fastapi/page_0::0"],
+            "status": "accepted",
+            "accepted_qid": "q0001",
+        },
+        {
+            "candidate_id": "cand_0002",
+            "question": "How does FastAPI dependency injection middleware validation handle typed parameters?",
+            "suggested_qtype": "single",
+            "suggested_gold_ids": ["fastapi/page_0::1"],
+            "status": "pending",
+        },
+        {
+            "candidate_id": "cand_0003",
+            "question": "Draft paraphrase wording to rewrite?",
+            "suggested_qtype": "paraphrase",
+            "suggested_gold_ids": ["pydantic/page_0::0"],
+            "status": "pending",
+        },
+        {
+            "candidate_id": "cand_0004",
+            "question": "Unverified rewrite wording?",
+            "suggested_qtype": "single",
+            "suggested_gold_ids": ["pydantic/page_0::1"],
+            "status": "pending",
+        },
+        {
+            "candidate_id": "cand_0005",
+            "question": "Bad duplicate candidate?",
+            "suggested_qtype": "single",
+            "suggested_gold_ids": ["fastapi/page_0::2"],
+            "status": "pending",
+        },
+        {
+            "candidate_id": "cand_0006",
+            "question": "Ambiguous candidate needing human input?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "status": "pending",
+        },
+    ]
+    raw_cands = "\n".join(json.dumps(c) for c in candidates) + "\n"
+    candidates_path.write_text(raw_cands, encoding="utf-8")
+    raw_qs = questions_path.read_text(encoding="utf-8")
+
+    packet, prep_summary = label_cli.prepare_batch_review_packet(
+        corpus_path=corpus_path,
+        questions_path=questions_path,
+        candidates_path=candidates_path,
+        output_packet_path=packet_path,
+        bm25_k=3,
+    )
+    assert prep_summary["total_candidates"] == 6
+    assert prep_summary["pending_exported"] == 5
+    assert [row["candidate_id"] for row in packet] == [
+        "cand_0002", "cand_0003", "cand_0004", "cand_0005", "cand_0006"
+    ]
+    assert packet[0]["gold_passages"][0]["id"] == "fastapi/page_0::1"
+    assert len(packet[0]["bm25_top_hits"]) == 3
+
+    decisions = [
+        {
+            "candidate_id": "cand_0002",
+            "original_question": candidates[1]["question"],
+            "proposed_question": None,
+            "decision": "ACCEPT",
+            "final_qtype": "single",
+            "gold_ids": ["fastapi/page_0::1"],
+            "evidence": [{"passage_id": "fastapi/page_0::1", "evidence": "Parses query strings, headers, cookies, and JSON."}],
+            "confidence": "high",
+            "explanation": "Supported directly.",
+            "unresolved_concern": None,
+            "corpus_support_verified": True,
+        },
+        {
+            "candidate_id": "cand_0003",
+            "original_question": candidates[2]["question"],
+            "proposed_question": "How does Pydantic strict mode enforce types without coercion?",
+            "decision": "REWRITE",
+            "final_qtype": "paraphrase",
+            "gold_ids": ["pydantic/page_0::0", "pydantic/page_0::1"],
+            "evidence": [
+                {"passage_id": "pydantic/page_0::0", "evidence": "Strict mode rejects mismatched types without coercion."},
+                {"passage_id": "pydantic/page_0::1", "evidence": "Strict mode rejects mismatched types without coercion."},
+            ],
+            "confidence": "high",
+            "explanation": "Rewritten cleanly and expanded with equivalent passage.",
+            "unresolved_concern": None,
+            "corpus_support_verified": True,
+        },
+        {
+            "candidate_id": "cand_0004",
+            "original_question": candidates[3]["question"],
+            "proposed_question": "Unverified replacement text?",
+            "decision": "REWRITE",
+            "final_qtype": "single",
+            "gold_ids": ["pydantic/page_0::1"],
+            "evidence": [],
+            "confidence": "low",
+            "explanation": "Rewrite not yet verified against corpus.",
+            "unresolved_concern": "Needs verification",
+            "corpus_support_verified": False,
+        },
+        {
+            "candidate_id": "cand_0005",
+            "original_question": candidates[4]["question"],
+            "proposed_question": None,
+            "decision": "REJECT",
+            "final_qtype": "single",
+            "gold_ids": [],
+            "evidence": [],
+            "confidence": "high",
+            "explanation": "Unsuitable.",
+            "unresolved_concern": None,
+            "corpus_support_verified": False,
+        },
+        {
+            "candidate_id": "cand_0006",
+            "original_question": candidates[5]["question"],
+            "proposed_question": None,
+            "decision": "NEEDS_HUMAN_REVIEW",
+            "final_qtype": "unanswerable",
+            "gold_ids": [],
+            "evidence": [],
+            "confidence": "low",
+            "explanation": "Ambiguous.",
+            "unresolved_concern": "Check manually.",
+            "corpus_support_verified": False,
+        },
+    ]
+    decisions_path.write_text("\n".join(json.dumps(d) for d in decisions) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "label_cli.py",
+            "batch-review",
+            "--corpus", str(corpus_path),
+            "--questions", str(questions_path),
+            "--candidates", str(candidates_path),
+            "--decisions", str(decisions_path),
+            "--proposed-questions", str(proposed_path),
+        ],
+    )
+    label_cli.main()
+
+    # Original files must remain completely untouched
+    assert questions_path.read_text(encoding="utf-8") == raw_qs
+    assert candidates_path.read_text(encoding="utf-8") == raw_cands
+
+    proposed_qs = load_questions(proposed_path)
+    assert len(proposed_qs) == 3
+    assert proposed_qs[0] == existing_q
+    assert [q["qid"] for q in proposed_qs] == ["q0001", "q0002", "q0003"]
+    assert proposed_qs[1]["question"] == candidates[1]["question"]
+    assert proposed_qs[2]["question"] == "How does Pydantic strict mode enforce types without coercion?"
+    assert proposed_qs[2]["draft_question"] == candidates[2]["question"]
+    assert proposed_qs[2]["gold_ids"] == ["pydantic/page_0::0", "pydantic/page_0::1"]
+
+    passages = [json.loads(l) for l in corpus_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert validate_annotation_questions(proposed_qs, valid_passage_ids={p["id"] for p in passages}) == []
+
+    # Missing decision for a pending candidate must raise ValueError
+    decisions_missing = decisions[:-1]
+    decisions_path.write_text("\n".join(json.dumps(d) for d in decisions_missing) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing 1 pending candidate"):
+        label_cli.apply_batch_review_decisions(
+            corpus_path=corpus_path,
+            questions_path=questions_path,
+            candidates_path=candidates_path,
+            decisions_path=decisions_path,
+            proposed_questions_path=proposed_path,
+        )

@@ -98,10 +98,6 @@ def assign_splits(
     components = _build_connected_components(questions, dup_clusters)
 
     rng = random.Random(seed)
-    rng.shuffle(components)
-    # Assign larger indivisible connected components first while preserving shuffled tie order
-    components.sort(key=len, reverse=True)
-
     total_n = len(questions)
     target_dev_total = dev_ratio * total_n
     total_qt = Counter(q["qtype"] for q in questions)
@@ -113,45 +109,90 @@ def assign_splits(
             total_src[s] += 1
     target_dev_src = {s: dev_ratio * cnt for s, cnt in total_src.items()}
 
+    # Order strata from rarest to most common; assign each connected component
+    # to the rarest qtype present in that component so rare groups are never
+    # starved by global total-size rounding.
+    strata_order = sorted(
+        VALID_QTYPES,
+        key=lambda qt: (total_qt[qt], VALID_QTYPES.index(qt)),
+    )
+    stratum_rank = {qt: rank for rank, qt in enumerate(strata_order)}
+    comps_by_stratum: dict[str, list[list[int]]] = defaultdict(list)
+    for comp in components:
+        rarest_qt = min(
+            (questions[i]["qtype"] for i in comp),
+            key=lambda qt: stratum_rank[qt],
+        )
+        comps_by_stratum[rarest_qt].append(comp)
+
+    non_empty_strata = [qt for qt in strata_order if comps_by_stratum[qt]]
+
     dev_total = 0
     dev_qt: Counter[str] = Counter()
     dev_src: Counter[str] = Counter()
     split_for_idx: dict[int, str] = {}
 
-    for comp in components:
-        comp_qt = Counter(questions[i]["qtype"] for i in comp)
-        comp_src: Counter[str] = Counter()
-        for i in comp:
-            for s in _answerable_sources(questions[i], by_id):
-                comp_src[s] += 1
+    for stratum_idx, qt in enumerate(non_empty_strata):
+        stratum_comps = list(comps_by_stratum[qt])
+        rng.shuffle(stratum_comps)
+        # Assign larger indivisible connected components first while preserving shuffled tie order
+        stratum_comps.sort(key=len, reverse=True)
 
-        # Score placing component in dev vs leaving in test
-        dev_cost = (
-            sum((dev_qt[qt] + comp_qt[qt] - target_dev_qt[qt]) ** 2 for qt in VALID_QTYPES)
-            + (dev_total + len(comp) - target_dev_total) ** 2
-        )
-        test_cost = (
-            sum((dev_qt[qt] - target_dev_qt[qt]) ** 2 for qt in VALID_QTYPES)
-            + (dev_total - target_dev_total) ** 2
-        )
+        is_fill_stratum = stratum_idx == len(non_empty_strata) - 1
+        groups_in_dev = 0
+        groups_in_test = 0
+        enforce_both_splits = len(stratum_comps) >= 2 and 0.0 < dev_ratio < 1.0
 
-        dev_src_cost = sum((dev_src[s] + comp_src[s] - target_dev_src[s]) ** 2 for s in total_src)
-        test_src_cost = sum((dev_src[s] - target_dev_src[s]) ** 2 for s in total_src)
+        for pos, comp in enumerate(stratum_comps):
+            comp_qt = Counter(questions[i]["qtype"] for i in comp)
+            comp_src: Counter[str] = Counter()
+            for i in comp:
+                for s in _answerable_sources(questions[i], by_id):
+                    comp_src[s] += 1
 
-        if (dev_cost, dev_src_cost) < (test_cost, test_src_cost):
-            chosen = "dev"
-        elif (test_cost, test_src_cost) < (dev_cost, dev_src_cost):
-            chosen = "test"
-        else:
-            chosen = "dev" if rng.random() < dev_ratio else "test"
+            remaining_after = len(stratum_comps) - (pos + 1)
+            if enforce_both_splits and groups_in_dev == 0 and remaining_after == 0:
+                chosen = "dev"
+            elif enforce_both_splits and groups_in_test == 0 and remaining_after == 0:
+                chosen = "test"
+            else:
+                dev_stratum_cost = (dev_qt[qt] + comp_qt[qt] - target_dev_qt[qt]) ** 2
+                test_stratum_cost = (dev_qt[qt] - target_dev_qt[qt]) ** 2
 
-        if chosen == "dev":
-            dev_total += len(comp)
-            dev_qt.update(comp_qt)
-            dev_src.update(comp_src)
+                dev_total_cost = (dev_total + len(comp) - target_dev_total) ** 2
+                test_total_cost = (dev_total - target_dev_total) ** 2
 
-        for idx in comp:
-            split_for_idx[idx] = chosen
+                dev_src_cost = sum(
+                    (dev_src[s] + comp_src[s] - target_dev_src[s]) ** 2 for s in total_src
+                )
+                test_src_cost = sum(
+                    (dev_src[s] - target_dev_src[s]) ** 2 for s in total_src
+                )
+
+                if is_fill_stratum:
+                    dev_key = (dev_total_cost, dev_stratum_cost, dev_src_cost)
+                    test_key = (test_total_cost, test_stratum_cost, test_src_cost)
+                else:
+                    dev_key = (dev_stratum_cost, dev_total_cost, dev_src_cost)
+                    test_key = (test_stratum_cost, test_total_cost, test_src_cost)
+
+                if dev_key < test_key:
+                    chosen = "dev"
+                elif test_key < dev_key:
+                    chosen = "test"
+                else:
+                    chosen = "dev" if rng.random() < dev_ratio else "test"
+
+            if chosen == "dev":
+                dev_total += len(comp)
+                dev_qt.update(comp_qt)
+                dev_src.update(comp_src)
+                groups_in_dev += 1
+            else:
+                groups_in_test += 1
+
+            for idx in comp:
+                split_for_idx[idx] = chosen
 
     updated = [
         {**q, "split": split_for_idx[idx]} for idx, q in enumerate(questions)

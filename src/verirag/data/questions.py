@@ -8,7 +8,7 @@ from typing import Any
 
 VALID_QTYPES: tuple[str, ...] = ("single", "multi", "paraphrase", "unanswerable")
 VALID_SPLITS: tuple[str, ...] = ("dev", "test")
-VALID_ORIGINS: tuple[str, ...] = ("human", "llm_draft_human_verified")
+VALID_ORIGINS: tuple[str, ...] = ("human", "llm_draft_human_verified", "llm_curated")
 PRE_SPLIT_VALUE = "unassigned"
 REQUIRED_FIELDS: tuple[str, ...] = (
     "qid",

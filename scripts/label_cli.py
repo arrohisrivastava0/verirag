@@ -22,12 +22,17 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
-from verirag.data.overlap import bm25_search_top_k
+from verirag.data.overlap import (
+    bm25_search_top_k,
+    compute_overlap_metrics,
+    tokenize_keywords,
+)
 from verirag.data.questions import (
     PRE_SPLIT_VALUE,
     VALID_QTYPES,
@@ -38,6 +43,13 @@ from verirag.data.questions import (
     validate_question,
 )
 from verirag.eval.dups import cluster_members, load_dup_clusters
+
+VALID_REVIEW_DECISIONS: tuple[str, ...] = (
+    "ACCEPT",
+    "REWRITE",
+    "REJECT",
+    "NEEDS_HUMAN_REVIEW",
+)
 
 QTYPE_MENU = {
     "1": "single",
@@ -650,29 +662,327 @@ def run_review_session(
     return counts
 
 
+def _find_near_duplicates(
+    question: str,
+    item_id: str,
+    comparison_pool: list[tuple[str, str]],
+    threshold: float = 0.45,
+) -> list[dict[str, Any]]:
+    """Return items in comparison_pool with keyword Jaccard >= threshold."""
+    q_kw = set(tokenize_keywords(question))
+    if not q_kw:
+        return []
+    matches: list[dict[str, Any]] = []
+    for other_id, other_q in comparison_pool:
+        if other_id == item_id:
+            continue
+        o_kw = set(tokenize_keywords(other_q))
+        if not o_kw:
+            continue
+        jac = len(q_kw & o_kw) / len(q_kw | o_kw)
+        if jac >= threshold:
+            matches.append(
+                {
+                    "id": other_id,
+                    "question": other_q,
+                    "keyword_jaccard": round(jac, 4),
+                }
+            )
+    matches.sort(key=lambda m: (-m["keyword_jaccard"], m["id"]))
+    return matches
+
+
+def prepare_batch_review_packet(
+    corpus_path: Path,
+    questions_path: Path,
+    candidates_path: Path,
+    output_packet_path: Path,
+    dup_clusters_path: Path | None = None,
+    bm25_k: int = 5,
+    dup_threshold: float = 0.45,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build a batch-review packet JSONL for all pending candidates without modifying inputs."""
+    passages, by_id = load_corpus(corpus_path)
+    dup_clusters = (
+        load_dup_clusters(dup_clusters_path)
+        if dup_clusters_path is not None and dup_clusters_path.is_file()
+        else {}
+    )
+    clusters_by_cid = cluster_members(dup_clusters)
+    existing = load_questions(questions_path)
+    candidates = _load_jsonl(candidates_path)
+    pending = [c for c in candidates if c.get("status", "pending") == "pending"]
+
+    comparison_pool: list[tuple[str, str]] = [
+        (str(q["qid"]), str(q["question"])) for q in existing
+    ] + [
+        (str(c["candidate_id"]), str(c["question"])) for c in candidates
+    ]
+
+    packet: list[dict[str, Any]] = []
+    for cand in pending:
+        cid = str(cand["candidate_id"])
+        q_text = str(cand.get("question", "")).strip()
+        gold_ids = list(cand.get("suggested_gold_ids", []))
+        gold_details: list[dict[str, Any]] = []
+        gold_texts: list[str] = []
+        for gid in gold_ids:
+            p = by_id.get(gid)
+            if p is not None:
+                gold_texts.append(p["text"])
+                cluster_id = dup_clusters.get(gid)
+                gold_details.append(
+                    {
+                        "id": gid,
+                        "source": p.get("source"),
+                        "title": p.get("title"),
+                        "short": p.get("short"),
+                        "in_cluster": p.get("in_cluster"),
+                        "cluster_id": cluster_id,
+                        "cluster_members": sorted(clusters_by_cid[cluster_id]) if cluster_id else [],
+                        "text": p["text"],
+                    }
+                )
+            else:
+                gold_details.append({"id": gid, "missing_from_corpus": True})
+
+        overlap = compute_overlap_metrics(q_text, gold_texts) if gold_texts else None
+        bm25_hits = bm25_search_top_k(q_text, passages, k=bm25_k, include_text_top_n=min(3, bm25_k))
+        near_dups = _find_near_duplicates(q_text, cid, comparison_pool, threshold=dup_threshold)
+
+        packet.append(
+            {
+                "candidate_id": cid,
+                "question": q_text,
+                "suggested_qtype": cand.get("suggested_qtype", "single"),
+                "suggested_gold_ids": gold_ids,
+                "gold_passages": gold_details,
+                "overlap_metrics": overlap,
+                "bm25_top_hits": bm25_hits,
+                "near_duplicate_matches": near_dups,
+                "likely_answerable": cand.get("likely_answerable"),
+            }
+        )
+
+    _write_jsonl(output_packet_path, packet)
+    summary = {
+        "total_candidates": len(candidates),
+        "pending_exported": len(packet),
+        "existing_questions": len(existing),
+        "with_near_duplicates": sum(1 for item in packet if item["near_duplicate_matches"]),
+    }
+    return packet, summary
+
+
+def apply_batch_review_decisions(
+    corpus_path: Path,
+    questions_path: Path,
+    candidates_path: Path,
+    decisions_path: Path,
+    proposed_questions_path: Path,
+) -> dict[str, Any]:
+    """Validate batch review decisions and write proposed questions JSONL without modifying inputs."""
+    _, by_id = load_corpus(corpus_path)
+    valid_ids = set(by_id.keys())
+    existing = load_questions(questions_path)
+    candidates = _load_jsonl(candidates_path)
+    decisions = _load_jsonl(decisions_path)
+
+    cand_by_id = {str(c["candidate_id"]): c for c in candidates}
+    pending_ids = [
+        str(c["candidate_id"]) for c in candidates if c.get("status", "pending") == "pending"
+    ]
+    pending_set = set(pending_ids)
+
+    seen_decision_ids: set[str] = set()
+    decisions_by_id: dict[str, dict[str, Any]] = {}
+    for idx, dec in enumerate(decisions):
+        cid = str(dec.get("candidate_id", "")).strip()
+        if not cid:
+            raise ValueError(f"Decision row {idx} is missing candidate_id.")
+        if cid in seen_decision_ids:
+            raise ValueError(f"Duplicate decision for candidate_id {cid!r}.")
+        if cid not in cand_by_id:
+            raise ValueError(f"Decision references unknown candidate_id {cid!r}.")
+        if cid not in pending_set:
+            raise ValueError(
+                f"Decision references non-pending candidate {cid!r} (status={cand_by_id[cid].get('status')!r})."
+            )
+        decision_val = dec.get("decision")
+        if decision_val not in VALID_REVIEW_DECISIONS:
+            raise ValueError(
+                f"Invalid decision {decision_val!r} for {cid}; expected one of {VALID_REVIEW_DECISIONS}."
+            )
+        seen_decision_ids.add(cid)
+        decisions_by_id[cid] = dec
+
+    missing_pending = [cid for cid in pending_ids if cid not in seen_decision_ids]
+    if missing_pending:
+        raise ValueError(
+            f"Decisions file is missing {len(missing_pending)} pending candidate(s): {missing_pending[:5]}"
+        )
+
+    proposed_questions: list[dict[str, Any]] = [copy.deepcopy(q) for q in existing]
+    decision_counts: Counter[str] = Counter({d: 0 for d in VALID_REVIEW_DECISIONS})
+    promoted_by_qtype: Counter[str] = Counter()
+    gold_corrections = 0
+    rewrites_promoted = 0
+    rewrites_unverified_skipped = 0
+
+    for cid in pending_ids:
+        cand = cand_by_id[cid]
+        dec = decisions_by_id[cid]
+        decision_val = dec["decision"]
+        decision_counts[decision_val] += 1
+
+        if decision_val in ("REJECT", "NEEDS_HUMAN_REVIEW"):
+            continue
+
+        original_q = str(cand.get("question", "")).strip()
+        if decision_val == "REWRITE":
+            final_q = str(dec.get("proposed_question") or "").strip()
+            if not final_q:
+                raise ValueError(f"REWRITE decision for {cid} is missing non-empty proposed_question.")
+        else:
+            final_q = str(dec.get("proposed_question") or original_q).strip()
+
+        qtype = str(dec.get("final_qtype") or cand.get("suggested_qtype", "single"))
+        if qtype not in VALID_QTYPES:
+            raise ValueError(f"Invalid final_qtype {qtype!r} for {cid}.")
+        answerable = qtype != "unanswerable"
+        gold_ids = list(dec.get("gold_ids", cand.get("suggested_gold_ids", [])))
+
+        evidence = dec.get("evidence")
+        has_gold_evidence = False
+        if answerable:
+            if isinstance(evidence, list):
+                ev_ids = {str(item.get("passage_id", "")) for item in evidence if isinstance(item, dict)}
+                has_gold_evidence = bool(gold_ids) and all(gid in ev_ids for gid in gold_ids)
+            elif isinstance(evidence, dict):
+                has_gold_evidence = bool(gold_ids) and all(gid in evidence and str(evidence[gid]).strip() for gid in gold_ids)
+        else:
+            has_gold_evidence = dec.get("corpus_support_verified") is True
+
+        if decision_val == "REWRITE":
+            verified = dec.get("corpus_support_verified")
+            if verified is False or (verified is None and not has_gold_evidence):
+                rewrites_unverified_skipped += 1
+                continue
+            if answerable and not has_gold_evidence:
+                raise ValueError(
+                    f"REWRITE promotion for answerable {cid} requires explicit supporting evidence for all gold_ids={gold_ids}."
+                )
+
+        if gold_ids != list(cand.get("suggested_gold_ids", [])):
+            gold_corrections += 1
+
+        qid = next_qid(proposed_questions)
+        record: dict[str, Any] = {
+            "qid": qid,
+            "question": final_q,
+            "answerable": answerable,
+            "gold_ids": gold_ids,
+            "split": PRE_SPLIT_VALUE,
+            "qtype": qtype,
+            "origin": "llm_draft_human_verified",
+        }
+        if final_q != original_q:
+            record["draft_question"] = original_q
+        if cand.get("suggested_alt_gold_ids"):
+            record["suggested_alt_gold_ids"] = list(cand["suggested_alt_gold_ids"])
+
+        errors = validate_question(
+            record,
+            valid_passage_ids=valid_ids,
+            require_final_split=False,
+        )
+        if errors:
+            raise ValueError(f"Promoted record for {cid} failed validation: {errors}")
+
+        proposed_questions.append(record)
+        promoted_by_qtype[qtype] += 1
+        if decision_val == "REWRITE":
+            rewrites_promoted += 1
+
+    _write_jsonl(proposed_questions_path, proposed_questions)
+    return {
+        "pending_reviewed": len(pending_ids),
+        "decision_counts": dict(decision_counts),
+        "existing_preserved": len(existing),
+        "new_promoted": len(proposed_questions) - len(existing),
+        "rewrites_promoted": rewrites_promoted,
+        "rewrites_unverified_skipped": rewrites_unverified_skipped,
+        "gold_corrections": gold_corrections,
+        "promoted_by_qtype": dict(promoted_by_qtype),
+        "total_proposed_questions": len(proposed_questions),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Question-first labeling & candidate review CLI.")
     parser.add_argument(
         "command",
         nargs="?",
         default=None,
-        choices=["label", "review"],
-        help="Optional mode ('label' or 'review').",
+        choices=["label", "review", "batch-review"],
+        help="Optional mode ('label', 'review', or 'batch-review').",
     )
-    parser.add_argument("--mode", default=None, choices=["label", "review"], help="CLI mode.")
+    parser.add_argument(
+        "--mode",
+        default=None,
+        choices=["label", "review", "batch-review"],
+        help="CLI mode.",
+    )
     parser.add_argument("--corpus", default="data/corpus.jsonl", help="Path to corpus.jsonl.")
-    parser.add_argument("--questions", default="data/questions.jsonl", help="Output questions.jsonl path.")
+    parser.add_argument("--questions", default="data/questions.jsonl", help="Existing/output questions.jsonl path.")
     parser.add_argument("--drafts", default="data/question_drafts.jsonl", help="Draft questions path.")
     parser.add_argument("--dup-clusters", default="data/dup_clusters.json", help="Duplicate clusters JSON.")
     parser.add_argument(
         "--candidates",
         default=None,
-        help="Candidates JSONL path (defaults to data/candidates.jsonl in review mode).",
+        help="Candidates JSONL path (defaults to data/candidates.jsonl in review/batch-review mode).",
     )
+    parser.add_argument(
+        "--decisions",
+        default=None,
+        help="Batch review decisions JSONL path (in batch-review mode, validates & generates proposed questions).",
+    )
+    parser.add_argument(
+        "--batch-out",
+        default="output/batch_review_packet.jsonl",
+        help="Output batch-review packet path when --decisions is omitted.",
+    )
+    parser.add_argument(
+        "--proposed-questions",
+        default="data/questions_review_proposed.jsonl",
+        help="Output proposed questions JSONL path for batch-review --decisions.",
+    )
+    parser.add_argument("--bm25-k", type=int, default=5, help="Top-k BM25 hits per candidate in batch packet.")
     args = parser.parse_args()
 
     mode = args.mode or args.command or "label"
-    if mode == "review":
+    if mode == "batch-review":
+        cand_path = Path(args.candidates or "data/candidates.jsonl")
+        if args.decisions:
+            summary = apply_batch_review_decisions(
+                corpus_path=Path(args.corpus),
+                questions_path=Path(args.questions),
+                candidates_path=cand_path,
+                decisions_path=Path(args.decisions),
+                proposed_questions_path=Path(args.proposed_questions),
+            )
+            print(f"Batch review applied: {summary}")
+        else:
+            _, summary = prepare_batch_review_packet(
+                corpus_path=Path(args.corpus),
+                questions_path=Path(args.questions),
+                candidates_path=cand_path,
+                output_packet_path=Path(args.batch_out),
+                dup_clusters_path=Path(args.dup_clusters),
+                bm25_k=args.bm25_k,
+            )
+            print(f"Batch review packet prepared at {args.batch_out}: {summary}")
+    elif mode == "review":
         cand_path = Path(args.candidates or "data/candidates.jsonl")
         counts = run_review_session(
             corpus_path=Path(args.corpus),
