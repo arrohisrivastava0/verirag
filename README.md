@@ -9,6 +9,10 @@ VeriRAG will be a plain-Python grounded question-answering system over technical
 - **Frozen corpus and licence provenance:** `scripts/prepare_corpus.py` and `configs/chunking.yaml` freeze `data/corpus.jsonl` (SHA-256 `0b8094ec65c3cfcbba12abd3d6d3affa88b99bc0c3525372c516f9006ed6a469`, 2,078 passages: 1,392 from FastAPI `0.168.3` and 686 from Pydantic `v2.14.4`) plus `data/dup_clusters.json` (25 near-duplicate clusters covering 113 passages), with provenance and MIT licence records in `docs/corpus.md`, `data/raw/LICENSE`, and `data/raw/pydantic/LICENSE`.
 - **Annotation guidelines and design notes:** `docs/annotation_guideline.md`, `docs/design_notes.md`, and `data/README.md` define question types (`single`, `multi`, `paraphrase`, `unanswerable`), evidence semantics, and dataset validation rules.
 - **Labeling and candidate-drafting tools:** `scripts/label_cli.py` (question-first manual labeling and candidate review mode), `scripts/draft_candidates.py` (Groq candidate drafting with SQLite cache, lexical overlap flags, BM25 hit inspection, and unanswerable validation gates), `src/verirag/data/questions.py`, `src/verirag/data/overlap.py`, and `scripts/overlap_report.py`.
+
+## How the evaluation set was built
+
+Question candidates were drafted by an LLM, curated and checked by an LLM judge (`scripts/auto_triage.py`, `scripts/draft_hard.py`), and a human audits a random sample whose agreement rate is reported (`scripts/audit_cli.py`, `scripts/audit_report.py`). Origin is stored per question in `data/questions.jsonl` (`human`, `llm_curated`, `llm_triaged`, or `llm_triaged_human_audited`).
 - **Evaluation-split and duplicate-cluster tooling:** `scripts/label_stats.py`, `scripts/assign_split.py` (group-aware stratified `dev`/`test` assignment without duplicate-cluster leakage), and `src/verirag/eval/dups.py`.
 - **Tests:** `tests/` covers corpus integrity, duplicate-cluster helpers, question schema validation, labeling CLI, candidate drafting/review, overlap reporting, label stats, and split assignment.
 

@@ -408,3 +408,19 @@ def test_real_questions_file_if_present(real_corpus_ids: set[str]) -> None:
         valid_passage_ids=real_corpus_ids,
     )
     assert errors == [], f"data/questions.jsonl validation errors: {errors}"
+
+    by_qid = {r["qid"]: r for r in records}
+    if "q0001" in by_qid:
+        assert by_qid["q0001"]["origin"] == "human"
+    for idx in range(2, 46):
+        qid = f"q{idx:04d}"
+        if qid in by_qid:
+            assert by_qid[qid]["origin"] == "llm_curated"
+            assert "previous_origin" in by_qid[qid]
+
+
+def test_valid_origins_includes_triage_values() -> None:
+    from verirag.data.questions import VALID_ORIGINS
+
+    for origin in ("human", "llm_curated", "llm_triaged", "llm_triaged_human_audited"):
+        assert origin in VALID_ORIGINS
