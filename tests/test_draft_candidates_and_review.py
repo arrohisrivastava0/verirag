@@ -162,7 +162,13 @@ def test_sampling_filters_eligibility_and_balances_sources(tmp_path: Path) -> No
     assert para_count == 8
     assert not hasattr(draft_candidates, "sample_multi_pairs")
     assert "when-does" not in draft_candidates.STYLES
-    assert "different_release" in draft_candidates.UNANSWERABLE_MODES
+    assert "different_release" not in draft_candidates.UNANSWERABLE_MODES
+    assert "fastapi_pydantic_mixup" not in draft_candidates.UNANSWERABLE_MODES
+    assert draft_candidates.UNANSWERABLE_MODES == (
+        "invented_parameter",
+        "other_framework",
+    )
+    assert "fastapi_pydantic_mixup" in draft_candidates.ALL_UNANSWERABLE_MODES
 
 
 def test_overlap_flag_depends_only_on_longest_shared_run() -> None:
@@ -198,10 +204,27 @@ def test_generate_candidates_flags_bm25_hits_and_caches_sqlite(tmp_path: Path) -
             else:
                 q = "When does FastAPI dependency injection middleware validation feature handle typed inputs?"
             return {"response_text": q, "prompt_tokens": 50, "completion_tokens": 15, "reasoning_tokens": 4, "total_tokens": 65}
-        # Unanswerable calls: make one >=60% content overlap (likely_answerable=True) and others low overlap
-        if "UNANSWERABLE" in usr and call_counter[0] == 8:
+        # Unanswerable calls: return category-valid questions for each mode
+        if "Category: invented_parameter" in usr:
             return {
-                "response_text": "Does FastAPI middleware dependency injection validation handle OpenAPI schemas?",
+                "response_text": "What does passing `fake_strict_cache=True` to FastAPI `Depends()` do?",
+                "prompt_tokens": 50,
+                "completion_tokens": 15,
+                "reasoning_tokens": 4,
+                "total_tokens": 65,
+            }
+        if "Category: other_framework" in usr:
+            # High overlap on FastAPI/middleware/dependency/validation to exercise likely_answerable=True
+            return {
+                "response_text": "Does Django middleware dependency injection validation handle OpenAPI schemas?",
+                "prompt_tokens": 50,
+                "completion_tokens": 15,
+                "reasoning_tokens": 4,
+                "total_tokens": 65,
+            }
+        if "Category: fastapi_pydantic_mixup" in usr:
+            return {
+                "response_text": "Can FastAPI `Depends()` override a Pydantic `ConfigDict` setting?",
                 "prompt_tokens": 50,
                 "completion_tokens": 15,
                 "reasoning_tokens": 4,
@@ -315,6 +338,379 @@ def test_append_copies_seed_file_if_missing_and_continues_ids_without_collision(
     assert [r["candidate_id"] for r in all_rows] == [
         "cand_0001", "cand_0005", "cand_0006", "cand_0007", "cand_0008", "cand_0009"
     ]
+
+
+def test_unanswerable_gates_enforce_category_and_corpus_checks() -> None:
+    corpus_lower = "fastapi depends use_cache max_concurrency pydantic basemodel configdict strict"
+
+    # >= 20 words rejected
+    long_q = " ".join(["word"] * 20) + "?"
+    assert any("over_19_words" in r for r in draft_candidates.check_unanswerable_gates(long_q, "other_framework", corpus_lower))
+
+    # Version shortcut rejected
+    assert "version_number_shortcut" in draft_candidates.check_unanswerable_gates(
+        "How does FastAPI 0.168.3 support Flask blueprints?", "other_framework", corpus_lower
+    )
+
+    # Counterfactual phrasing rejected
+    assert "counterfactual_accepts_phrasing" in draft_candidates.check_unanswerable_gates(
+        "What happens if FastAPI Depends accepts `fake_timeout`?", "invented_parameter", corpus_lower
+    )
+
+    # invented_parameter: rejects x-* extensions and real corpus parameters
+    assert "arbitrary_x_extension" in draft_candidates.check_unanswerable_gates(
+        "How do you add `x-custom` to FastAPI routes?", "invented_parameter", corpus_lower
+    )
+    assert "parameter_exists_in_corpus:use_cache" in draft_candidates.check_unanswerable_gates(
+        "What does `use_cache=False` do in FastAPI `Depends()`?", "invented_parameter", corpus_lower
+    )
+    assert draft_candidates.check_unanswerable_gates(
+        "What does passing `retry_timeout=5` to FastAPI `Depends()` do?", "invented_parameter", corpus_lower
+    ) == []
+
+    # other_framework: requires external framework
+    assert "missing_external_framework" in draft_candidates.check_unanswerable_gates(
+        "How do I disable syntax highlighting in FastAPI Swagger UI?", "other_framework", corpus_lower
+    )
+    assert draft_candidates.check_unanswerable_gates(
+        "How do you use Flask `@app.route` on FastAPI class views?", "other_framework", corpus_lower
+    ) == []
+
+    # fastapi_pydantic_mixup: requires both FastAPI and Pydantic APIs
+    assert "missing_two_library_apis" in draft_candidates.check_unanswerable_gates(
+        "How does Pydantic `ConfigDict` validate fields?", "fastapi_pydantic_mixup", corpus_lower
+    )
+    assert draft_candidates.check_unanswerable_gates(
+        "Can you pass a Pydantic `BaseModel` as FastAPI `response_class`?", "fastapi_pydantic_mixup", corpus_lower
+    ) == []
+
+
+def test_v3_off_domain_parameters_and_plausible_invented_parameters() -> None:
+    corpus_lower = "fastapi depends use_cache query apirouter basemodel configdict set_cookie"
+
+    # Off-domain invented parameters rejected (including unparenthesized FastAPI Query)
+    for bad_q in (
+        "What does passing `cookie_secure=True` to `Query()` do?",
+        "What does passing `cookie_secure=True` to FastAPI Query do?",
+        "What does passing `json_encoder=True` to `Query()` do?",
+        "How does `sql_session=True` work in Pydantic `ConfigDict`?",
+    ):
+        reasons = draft_candidates.check_unanswerable_gates(bad_q, "invented_parameter", corpus_lower)
+        assert any(r.startswith("off_domain_parameter:") for r in reasons), (bad_q, reasons)
+
+    # Plausible, responsibility-aligned nonexistent parameters accepted
+    # (including 'normalize_case' / 'format_iso' which contain substring 'orm', and 'cookie_secure' on Cookie() field)
+    for good_q in (
+        "What does passing `coerce_empty=False` to FastAPI `Query()` do?",
+        "What does passing `normalize_case=True` to `Query()` do?",
+        "What does passing `format_iso=True` to `Header()` do?",
+        "What does passing `cookie_secure=True` to a `Cookie()` field do?",
+        "What does passing `cache_ttl=3600` to `Depends()` do?",
+        "What does passing `callback_schema=dict` to `APIRouter()` do?",
+    ):
+        assert draft_candidates.check_unanswerable_gates(good_q, "invented_parameter", corpus_lower) == [], good_q
+
+    # Real corpus parameter still rejected (gate not weakened)
+    real_reasons = draft_candidates.check_unanswerable_gates(
+        "What does passing `use_cache=False` to `Depends()` do?", "invented_parameter", corpus_lower
+    )
+    assert "parameter_exists_in_corpus:use_cache" in real_reasons
+
+
+def test_v3_runtime_integrations_stacking_and_conceptual_comparisons() -> None:
+    corpus_lower = "fastapi pydantic wsgimiddleware"
+
+    # Artificial cross-framework runtime combinations rejected (with or without inside/within)
+    for artificial_q in (
+        "What happens if a Flask Blueprint before_request function accesses flask.g inside a FastAPI route?",
+        "What happens if Django CSRF middleware checks a FastAPI Basic Auth username?",
+        "When Express res.locals runs inside a FastAPI dependency, how is state shared?",
+        "How do I attach Flask before_request hooks to a FastAPI route?",
+    ):
+        reasons = draft_candidates.check_unanswerable_gates(artificial_q, "other_framework", corpus_lower)
+        assert "artificial_cross_framework_runtime" in reasons, (artificial_q, reasons)
+
+    # Multi-clause stacking rejected (even without comma, or separated by period, single '?')
+    for stacked_q in (
+        "What happens if Flask-Smorest Blueprint spec_kwargs is used in FastAPI, and does Pydantic natively support that?",
+        "What happens if Flask-Smorest Blueprint spec_kwargs is used in FastAPI and does Pydantic natively support that?",
+        "Does FastAPI support Django ModelForm. How does Pydantic handle it?",
+        "Does FastAPI support Django ModelForm? Can Pydantic serialize it automatically?",
+    ):
+        reasons = draft_candidates.check_unanswerable_gates(stacked_q, "other_framework", corpus_lower)
+        assert "multi_clause_question_stacking" in reasons, (stacked_q, reasons)
+
+    # One-question sentences with 'and', code-span punctuation, or legitimate conceptual comparisons accepted
+    for conceptual_q in (
+        "Can FastAPI or Pydantic natively replicate Django ModelForm validation and instance creation logic?",
+        "Does FastAPI automatically propagate SQLAlchemy Session.expire_on_commit when using Pydantic models?",
+        "Can FastAPI automatically execute Marshmallow pre_load hooks during request validation without custom middleware?",
+        "Does FastAPI support Flask-Smorest Blueprint spec_kwargs for customizing OpenAPI generation?",
+        "Can FastAPI replicate Express router.use middleware error handling within an APIRouter?",
+        "Does FastAPI support Flask Blueprint-style prefixing within an APIRouter?",
+        "Can FastAPI mount a Flask app using WSGIMiddleware inside an existing app?",
+    ):
+        assert draft_candidates.check_unanswerable_gates(conceptual_q, "other_framework", corpus_lower) == [], conceptual_q
+
+    # Code-span '?' and 'and does not' inside conditional must not false-trigger multi-clause stacking
+    assert draft_candidates.check_unanswerable_gates(
+        "What does passing `pattern='a?b'` to `Query()` do?",
+        "invented_parameter",
+        corpus_lower,
+    ) == []
+    assert draft_candidates.check_unanswerable_gates(
+        "When Express `x` runs and does not fail, can FastAPI replicate it?",
+        "other_framework",
+        corpus_lower,
+    ) == []
+
+
+def test_no_auto_mixup_generation_but_manual_category_preserved(tmp_path: Path) -> None:
+    corpus_path = _mock_corpus_file(tmp_path)
+    out_path = tmp_path / "candidates.jsonl"
+    cache_db = tmp_path / "llm_cache.sqlite"
+
+    prompts_seen: list[str] = []
+
+    fw_q = iter(
+        [
+            "How do you use Flask `@app.route` class views in FastAPI?",
+            "What happens if a Django ModelForm is used as a FastAPI response_model?",
+            "Does Express `res.locals` work in FastAPI middleware?",
+        ]
+    )
+
+    def fake_llm(**kwargs):
+        usr = kwargs["user_prompt"]
+        prompts_seen.append(usr)
+        if "Category: invented_parameter" in usr:
+            return {"response_text": f"What does `fake_opt_{len(prompts_seen)}=True` do in FastAPI `Depends()`?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        return {"response_text": next(fw_q), "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    cands, _ = draft_candidates.generate_candidates(
+        corpus_path=corpus_path,
+        output_path=out_path,
+        cache_db_path=cache_db,
+        single_count=0,
+        unanswerable_count=6,
+        seed=44,
+        llm_fn=fake_llm,
+    )
+    assert len(cands) == 6
+    cats = [c["category"] for c in cands]
+    assert "fastapi_pydantic_mixup" not in cats
+    assert cats.count("invented_parameter") == 3
+    assert cats.count("other_framework") == 3
+    assert all("Category: fastapi_pydantic_mixup" not in p for p in prompts_seen)
+
+    # Manual/curated support for fastapi_pydantic_mixup remains intact
+    sys_p, usr_p = draft_candidates.build_unanswerable_prompt("Dependencies", "fastapi_pydantic_mixup", "how-to")
+    assert "Category: fastapi_pydantic_mixup" in usr_p
+    assert sys_p
+
+
+def test_other_framework_diversity_and_duplicate_rejection(tmp_path: Path) -> None:
+    corpus_path = _mock_corpus_file(tmp_path)
+    out_path = tmp_path / "candidates.jsonl"
+    cache_db = tmp_path / "llm_cache.sqlite"
+
+    fw_prompts: list[str] = []
+    other_idx = [0]
+
+    def fake_llm(**kwargs):
+        usr = kwargs["user_prompt"]
+        if "Category: invented_parameter" in usr:
+            return {"response_text": f"What does `fake_flag_{len(fw_prompts)}=1` do in FastAPI()?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        fw_prompts.append(usr)
+        other_idx[0] += 1
+        # Emit duplicate Django ModelForm on calls 2 and 3; call 1 uses Flask
+        if other_idx[0] == 1:
+            return {"response_text": "How do you use Flask `@app.route` class views in FastAPI?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        return {"response_text": "What happens if a Django ModelForm is used as FastAPI response_model?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    cands, stats = draft_candidates.generate_candidates(
+        corpus_path=corpus_path,
+        output_path=out_path,
+        cache_db_path=cache_db,
+        single_count=0,
+        unanswerable_count=6,
+        seed=44,
+        llm_fn=fake_llm,
+    )
+    # Prompts rotated across distinct frameworks (seed=44 -> Express, Flask-Smorest, Marshmallow)
+    expected_start = (44 + 0) % len(draft_candidates.EXTERNAL_FRAMEWORK_TARGETS)
+    expected_fws = [
+        draft_candidates.EXTERNAL_FRAMEWORK_TARGETS[(expected_start + i) % len(draft_candidates.EXTERNAL_FRAMEWORK_TARGETS)][0]
+        for i in range(3)
+    ]
+    for fw_prompt, expected_fw in zip(fw_prompts, expected_fws):
+        assert f"Explicitly target external framework: {expected_fw}" in fw_prompt
+    # Duplicate Django ModelForm rejected by diversity gate
+    assert stats["hard_rejected"] == 1
+    assert any(
+        "duplicate_framework_feature:django" in r["reasons"]
+        for r in stats["hard_rejection_reasons"]
+    )
+    assert len([c for c in cands if c["category"] == "other_framework"]) == 2
+
+
+def test_framework_rotation_and_duplicate_check_across_separate_and_appended_runs(tmp_path: Path) -> None:
+    corpus_path = _mock_corpus_file(tmp_path)
+    out_path = tmp_path / "candidates.jsonl"
+    cache_db = tmp_path / "llm_cache.sqlite"
+
+    # Seed file with a legacy candidate lacking 'category' (using a non-breaking hyphen too)
+    legacy_row = {
+        "candidate_id": "cand_0001",
+        "question": "What happens if a Django ModelForm is used as a FastAPI response_model?",
+        "suggested_qtype": "unanswerable",
+        "suggested_gold_ids": [],
+        "status": "pending",
+    }
+    legacy_smorest = {
+        "candidate_id": "cand_0002",
+        "question": "How does Flask\u2011Smorest Blueprint spec_kwargs work in FastAPI?",
+        "suggested_qtype": "unanswerable",
+        "suggested_gold_ids": [],
+        "status": "pending",
+    }
+    out_path.write_text(
+        json.dumps(legacy_row) + "\n" + json.dumps(legacy_smorest) + "\n",
+        encoding="utf-8",
+    )
+
+    seen_prompts: list[str] = []
+
+    def fake_llm(**kwargs):
+        usr = kwargs["user_prompt"]
+        if "Category: other_framework" in usr:
+            seen_prompts.append(usr)
+            # Emit a duplicate of legacy cand_0001 -> must be caught even though cand_0001 lacks 'category'
+            return {"response_text": "What happens if a Django ModelForm is used as a FastAPI response_model?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        return {"response_text": f"What does `fake_kw_{len(seen_prompts)}=1` do in FastAPI()?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    # Appended run with seed=44 and 2 existing other_framework rows -> starts at (44 + 2) % 6 = 4 (Marshmallow)
+    cands, stats = draft_candidates.generate_candidates(
+        corpus_path=corpus_path,
+        output_path=out_path,
+        cache_db_path=cache_db,
+        single_count=0,
+        unanswerable_count=2,
+        seed=44,
+        append=True,
+        llm_fn=fake_llm,
+    )
+    assert len(seen_prompts) == 1
+    expected_fw = draft_candidates.EXTERNAL_FRAMEWORK_TARGETS[
+        (44 + 2) % len(draft_candidates.EXTERNAL_FRAMEWORK_TARGETS)
+    ][0]
+    assert f"Explicitly target external framework: {expected_fw}" in seen_prompts[0]
+    assert stats["hard_rejected"] == 1
+    assert any("duplicate_framework_feature:django" in r["reasons"] for r in stats["hard_rejection_reasons"])
+
+    # Separate run with seed=45 starts at a different framework than seed=44
+    prompts_45: list[str] = []
+    draft_candidates.generate_candidates(
+        corpus_path=corpus_path,
+        output_path=tmp_path / "run_45.jsonl",
+        cache_db_path=cache_db,
+        single_count=0,
+        unanswerable_count=2,
+        seed=45,
+        append=False,
+        llm_fn=lambda **kw: (
+            prompts_45.append(kw["user_prompt"]) or {
+                "response_text": (
+                    "What does `fake_run45=1` do in FastAPI()?"
+                    if "Category: invented_parameter" in kw["user_prompt"]
+                    else "How do you use Express `res.locals` in FastAPI?"
+                ),
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+            }
+        ),
+    )
+    fw_prompt_45 = [p for p in prompts_45 if "Category: other_framework" in p][0]
+    expected_fw_45 = draft_candidates.EXTERNAL_FRAMEWORK_TARGETS[45 % len(draft_candidates.EXTERNAL_FRAMEWORK_TARGETS)][0]
+    assert f"Explicitly target external framework: {expected_fw_45}" in fw_prompt_45
+    assert expected_fw_45 != draft_candidates.EXTERNAL_FRAMEWORK_TARGETS[44 % len(draft_candidates.EXTERNAL_FRAMEWORK_TARGETS)][0]
+
+
+def test_broad_topic_hints_avoid_forced_unrelated_combinations() -> None:
+    passages = [
+        {"title": "HTTP Basic Auth > Check the username > Timing Attacks"},
+        {"title": "HTTP Basic Auth > Check the username > Fix it"},
+        {"title": "OpenAPI Callbacks > Write the callback documentation code > Add router"},
+        {"title": "About FastAPI versions"},
+        {"title": "Migration > Migration guide > Changes to config"},
+        {"title": "Benchmarks"},
+        {"title": "Alternatives, Inspiration and Comparisons > Django"},
+    ]
+    broad = draft_candidates.extract_broad_topic_hints(passages)
+    assert broad == ["HTTP Basic Auth", "OpenAPI Callbacks"]
+    _, usr_p = draft_candidates.build_unanswerable_prompt("HTTP Basic Auth", "other_framework", "how-to")
+    assert "NEVER combine unrelated documentation topics" in usr_p
+    assert "ONE coherent technical misconception" in usr_p
+
+
+def test_existing_candidates_and_schema_preserved_on_append(tmp_path: Path) -> None:
+    corpus_path = _mock_corpus_file(tmp_path)
+    out_path = tmp_path / "candidates.jsonl"
+    cache_db = tmp_path / "llm_cache.sqlite"
+
+    existing_mixup = {
+        "candidate_id": "cand_0001",
+        "question": "Can FastAPI `Depends()` override a Pydantic `@field_validator`?",
+        "suggested_qtype": "unanswerable",
+        "suggested_gold_ids": [],
+        "draft_model": "openai/gpt-oss-20b",
+        "status": "pending",
+        "category": "fastapi_pydantic_mixup",
+        "keyword_hits": [],
+        "likely_answerable": False,
+    }
+    out_path.write_text(json.dumps(existing_mixup) + "\n", encoding="utf-8")
+
+    cnt = [0]
+
+    def fake_llm(**kwargs):
+        cnt[0] += 1
+        usr = kwargs["user_prompt"]
+        if "Category: invented_parameter" in usr:
+            return {"response_text": f"What does `fake_ttl_{cnt[0]}=5` do in `FastAPI()`?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        return {"response_text": f"How do you use Flask Blueprints in FastAPI {cnt[0]}?", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    new_cands, _ = draft_candidates.generate_candidates(
+        corpus_path=corpus_path,
+        output_path=out_path,
+        cache_db_path=cache_db,
+        single_count=0,
+        unanswerable_count=2,
+        seed=44,
+        append=True,
+        llm_fn=fake_llm,
+    )
+    all_rows = [json.loads(l) for l in out_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(all_rows) == 3
+    assert all_rows[0] == existing_mixup
+    assert [r["candidate_id"] for r in all_rows] == ["cand_0001", "cand_0002", "cand_0003"]
+    for c in new_cands:
+        assert set(c.keys()) == {
+            "candidate_id",
+            "question",
+            "suggested_qtype",
+            "suggested_gold_ids",
+            "draft_model",
+            "status",
+            "category",
+            "keyword_hits",
+            "likely_answerable",
+        }
+        assert len(c["keyword_hits"]) == 5
+        assert "text" in c["keyword_hits"][0]
+        assert "text" in c["keyword_hits"][1]
+        assert isinstance(c["likely_answerable"], bool)
 
 
 def test_hard_rejection_rules_only_reject_format_violations(tmp_path: Path) -> None:

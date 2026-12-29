@@ -59,11 +59,131 @@ STYLES: tuple[str, ...] = (
     "what-happens-if",
     "what-is-used-for",
 )
+# Active automatic unanswerable modes (fastapi_pydantic_mixup is disabled for auto-gen
+# and kept in ALL_UNANSWERABLE_MODES for future manual curation).
 UNANSWERABLE_MODES: tuple[str, ...] = (
     "invented_parameter",
     "other_framework",
-    "different_release",
+)
+ALL_UNANSWERABLE_MODES: tuple[str, ...] = (
+    "invented_parameter",
+    "other_framework",
     "fastapi_pydantic_mixup",
+)
+EXTERNAL_FRAMEWORK_TARGETS: tuple[tuple[str, str], ...] = (
+    ("Flask", "Blueprints, @app.route class-based views, or @app.before_request decorators"),
+    ("Django", "ModelForm, signals, or QuerySet managers"),
+    ("Express", "res.locals, app.param, or router.use middleware"),
+    ("Flask-Smorest", "Blueprint spec_kwargs or @blp.arguments"),
+    ("Marshmallow", "pre_load/post_load hooks or partial schema loading"),
+    ("SQLAlchemy", "Session.expire_on_commit or relationship cascades"),
+)
+EXCLUDED_TOPIC_WORDS: frozenset[str] = frozenset(
+    {"version", "versions", "migration", "migrate", "benchmarks", "alternatives", "history", "about"}
+)
+MAX_UNANSWERABLE_WORDS = 19
+VERSION_SHORTCUT_RE = re.compile(
+    r"\b(?:v?\d+\.\d+(?:\.\d+)?|pydantic\s+v[12]|fastapi\s+0\.\d+)\b",
+    re.IGNORECASE,
+)
+COUNTERFACTUAL_ACCEPTS_RE = re.compile(
+    r"\bwhat\s+happens\s+if\b.*\baccepts?\b",
+    re.IGNORECASE,
+)
+MULTI_CLAUSE_STACK_RE = re.compile(
+    r"(?:\b(?:and|or)\s+(?:does|do|is|are|can|could|will|would|what|how|why|when|which)\b(?!\s+not\b)"
+    r"|[.;]\s+(?:does|do|is|are|can|could|will|would|what|how|why|when|which)\b)",
+    re.IGNORECASE,
+)
+EXT_RUNTIME_GLOBAL_RE = re.compile(
+    r"\b(?:flask\.g|res\.locals|request\.session)\b",
+    re.IGNORECASE,
+)
+EXT_RUNTIME_HOOK_RE = re.compile(
+    r"\b(?:before_request|after_request|teardown_request|csrf)\b",
+    re.IGNORECASE,
+)
+CONCEPTUAL_COMPARISON_RE = re.compile(
+    r"\b(?:equivalent|replicate|analogous|similar\s+to|support|replace)\b",
+    re.IGNORECASE,
+)
+RUNTIME_EMBEDDING_RE = re.compile(
+    r"\b(?:inside|within|during|runs?\s+(?:in|inside|within)|checks?\s+a\s+(?:fastapi|pydantic)|"
+    r"called\s+(?:in|inside|within)\s+a\s+(?:fastapi|pydantic)|attach\b.*\bto\b|"
+    r"access(?:es|ing)?\b|read(?:s|ing)?\b|inject(?:s|ing)?\b)",
+    re.IGNORECASE,
+)
+FASTAPI_RUNTIME_TARGET_RE = re.compile(
+    r"\b(?:fastapi|route|path\s+operation|depends|dependency|apirouter)\b",
+    re.IGNORECASE,
+)
+# Map target API keywords to disallowed off-domain parameter segments.
+# Word-boundary / capitalized checks avoid matching prose words like lowercase "query" or "field".
+API_OFF_DOMAIN_STEMS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (
+        re.compile(r"\b(?:Query|Header|Path)\b|\b(?:query|header|path)\s*\("),
+        ("cookie", "json_encoder", "serializer", "sql", "database", "orm", "session", "csrf", "jwt", "password", "cors", "smtp"),
+    ),
+    (
+        re.compile(r"\bCookie\b|\bcookie\s*\("),
+        ("json_encoder", "serializer", "sql", "database", "orm", "session", "csrf", "jwt", "cors", "smtp"),
+    ),
+    (
+        re.compile(r"\bDepends\b|\bdepends\s*\("),
+        ("cookie", "json_encoder", "cors", "swagger", "openapi", "sql_table", "csrf"),
+    ),
+    (
+        re.compile(r"\b(?:BaseModel|ConfigDict|TypeAdapter|create_model|model_dump)\b|\bField\s*\("),
+        ("cookie", "cors", "swagger", "openapi_url", "websocket", "sql_session", "csrf", "jwt", "bearer", "http_status", "database", "db_pool"),
+    ),
+    (
+        re.compile(r"\b(?:FastAPI|APIRouter)\b|\b(?:fastapi|apirouter)\s*\("),
+        ("sql_column", "orm_table"),
+    ),
+)
+ARBITRARY_X_EXT_RE = re.compile(r"['\"`]?x-[a-z0-9_-]+['\"`]?", re.IGNORECASE)
+EXTERNAL_FRAMEWORK_RE = re.compile(
+    r"\b(?:django|flask(?:-smorest)?|smorest|express(?:\.js|js)?|marshmallow|sqlalchemy|tornado|aiohttp|rails|spring)\b",
+    re.IGNORECASE,
+)
+FASTAPI_API_RE = re.compile(
+    r"\b(?:fastapi|depends|apirouter|dependency_overrides|response_class|backgroundtasks|query|header|cookie|middleware|apirequest|apiroute)\b",
+    re.IGNORECASE,
+)
+PYDANTIC_API_RE = re.compile(
+    r"\b(?:pydantic|basemodel|configdict|field|field_validator|model_validator|typeadapter|model_dump|create_model|validationerror|rootmodel)\b",
+    re.IGNORECASE,
+)
+KNOWN_REAL_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        "fastapi",
+        "pydantic",
+        "basemodel",
+        "configdict",
+        "depends",
+        "apirouter",
+        "apiroute",
+        "backgroundtasks",
+        "field_validator",
+        "model_validator",
+        "typeadapter",
+        "model_dump",
+        "model_dump_json",
+        "model_validate",
+        "model_validate_json",
+        "model_construct",
+        "model_json_schema",
+        "create_model",
+        "validationerror",
+        "rootmodel",
+        "dependency_overrides",
+        "response_class",
+        "response_model",
+        "openapi_extra",
+        "status_code",
+        "include_in_schema",
+        "model_config",
+    }
 )
 
 
@@ -314,6 +434,166 @@ def check_hard_rejection(question: str) -> list[str]:
     return reasons
 
 
+def _extract_candidate_param_tokens(question: str) -> list[str]:
+    """Extract candidate parameter/config identifier tokens from backticks, kwarg=, or snake_case."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for pat in (
+        re.compile(r"`([a-zA-Z_][a-zA-Z0-9_]*)`"),
+        re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*="),
+        re.compile(r"['\"]([a-zA-Z_][a-zA-Z0-9_]*)['\"]"),
+        re.compile(r"\b([a-z]+_[a-z0-9_]+)\b"),
+    ):
+        for match in pat.findall(question):
+            low = match.lower()
+            if low in KNOWN_REAL_IDENTIFIERS or low in seen:
+                continue
+            seen.add(low)
+            found.append(low)
+    return found
+
+
+def _normalize_hyphens(text: str) -> str:
+    return re.sub(r"[\u2010-\u2015\u2212]", "-", text)
+
+
+def _extract_framework_signature(question: str) -> tuple[str, frozenset[str]] | None:
+    """Return (framework_name, key_feature_tokens) for batch diversity checks."""
+    norm_q = _normalize_hyphens(question)
+    m = EXTERNAL_FRAMEWORK_RE.search(norm_q)
+    if not m:
+        return None
+    fw = m.group(0).lower().replace(".js", "")
+    if fw == "expressjs":
+        fw = "express"
+    if fw == "smorest":
+        fw = "flask-smorest"
+    tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9_]+", norm_q.lower())
+        if len(tok) > 2
+        and tok not in {
+            "what", "happens", "how", "does", "can", "use", "using", "used",
+            "with", "for", "from", "into", "the", "and", "fastapi", "pydantic",
+            "model", "route", "api", "feature", "support", "enable", "configure",
+            fw,
+        }
+    }
+    return fw, frozenset(tokens)
+
+
+def extract_broad_topic_hints(passages: list[dict[str, Any]]) -> list[str]:
+    """Return deduplicated top-level section topics (stripping deep ' > ' breadcrumbs)."""
+    seen: set[str] = set()
+    topics: list[str] = []
+    for p in passages:
+        raw_title = str(p.get("title", "")).strip()
+        if not raw_title:
+            continue
+        broad = raw_title.split(" > ")[0].strip()
+        if not broad or broad in seen:
+            continue
+        words = set(re.findall(r"[a-z0-9]+", broad.lower()))
+        if words & EXCLUDED_TOPIC_WORDS:
+            continue
+        seen.add(broad)
+        topics.append(broad)
+    return topics
+
+
+def _token_matches_stem(tok: str, stem: str) -> bool:
+    """Match complete underscore-delimited segments (or exact compound stems) to avoid substring false positives."""
+    if "_" in stem:
+        return tok == stem or stem in tok
+    return stem in tok.split("_")
+
+
+def _find_off_domain_parameters(question: str, param_tokens: list[str]) -> list[str]:
+    """Detect invented parameters that clearly mismatch the target API's responsibility."""
+    hits: list[str] = []
+    for api_pat, bad_stems in API_OFF_DOMAIN_STEMS:
+        if not api_pat.search(question):
+            continue
+        for tok in param_tokens:
+            for stem in bad_stems:
+                if _token_matches_stem(tok, stem) and tok not in hits:
+                    hits.append(tok)
+                    break
+    return hits
+
+
+def _is_artificial_cross_framework_runtime(question: str) -> bool:
+    """Detect artificial cross-framework runtime combinations while allowing conceptual comparisons."""
+    norm_q = _normalize_hyphens(question)
+    if "wsgimiddleware" in norm_q.lower():
+        return False
+    if CONCEPTUAL_COMPARISON_RE.search(norm_q):
+        return False
+    has_global = bool(EXT_RUNTIME_GLOBAL_RE.search(norm_q))
+    has_hook = bool(EXT_RUNTIME_HOOK_RE.search(norm_q))
+    if not (has_global or has_hook):
+        return False
+    return bool(RUNTIME_EMBEDDING_RE.search(norm_q) and FASTAPI_RUNTIME_TARGET_RE.search(norm_q))
+
+
+def check_unanswerable_gates(
+    question: str,
+    mode: str,
+    corpus_text_lower: str = "",
+    seen_framework_signatures: list[tuple[str, frozenset[str]]] | None = None,
+) -> list[str]:
+    """Run automated structural, phrasing, domain, diversity, and category gates for unanswerables."""
+    reasons = check_hard_rejection(question)
+    q = question.strip()
+    if not q:
+        return reasons
+
+    if len(q.split()) > MAX_UNANSWERABLE_WORDS:
+        reasons.append(f"over_{MAX_UNANSWERABLE_WORDS}_words")
+    if VERSION_SHORTCUT_RE.search(q):
+        reasons.append("version_number_shortcut")
+    if COUNTERFACTUAL_ACCEPTS_RE.search(q):
+        reasons.append("counterfactual_accepts_phrasing")
+
+    no_code_q = re.sub(r"`[^`]*`", "CODE", q)
+    if no_code_q.count("?") > 1 or MULTI_CLAUSE_STACK_RE.search(no_code_q):
+        reasons.append("multi_clause_question_stacking")
+
+    if mode == "invented_parameter":
+        if ARBITRARY_X_EXT_RE.search(q):
+            reasons.append("arbitrary_x_extension")
+        param_tokens = _extract_candidate_param_tokens(q)
+        if not param_tokens:
+            reasons.append("missing_invented_parameter_identifier")
+        else:
+            off_domain = _find_off_domain_parameters(q, param_tokens)
+            for tok in off_domain:
+                reasons.append(f"off_domain_parameter:{tok}")
+            if corpus_text_lower:
+                for tok in param_tokens:
+                    if re.search(rf"\b{re.escape(tok)}\b", corpus_text_lower):
+                        reasons.append(f"parameter_exists_in_corpus:{tok}")
+    elif mode == "other_framework":
+        if _is_artificial_cross_framework_runtime(q):
+            reasons.append("artificial_cross_framework_runtime")
+        sig = _extract_framework_signature(q)
+        if sig is None:
+            reasons.append("missing_external_framework")
+        elif seen_framework_signatures is not None:
+            fw, toks = sig
+            for prev_fw, prev_toks in seen_framework_signatures:
+                if fw == prev_fw and toks and prev_toks:
+                    overlap = len(toks & prev_toks) / min(len(toks), len(prev_toks))
+                    if overlap >= 0.5:
+                        reasons.append(f"duplicate_framework_feature:{fw}")
+                        break
+    elif mode == "fastapi_pydantic_mixup":
+        if not FASTAPI_API_RE.search(q) or not PYDANTIC_API_RE.search(q):
+            reasons.append("missing_two_library_apis")
+
+    return reasons
+
+
 def keyword_search_top_k(
     query: str,
     passages: list[dict[str, Any]],
@@ -412,35 +692,62 @@ def build_single_prompt(passage: dict[str, Any], qtype: str, style: str) -> tupl
     return system_prompt, user_prompt
 
 
-def build_unanswerable_prompt(topic_hint: str, mode: str, style: str) -> tuple[str, str]:
+def build_unanswerable_prompt(
+    topic_hint: str,
+    mode: str,
+    style: str,
+    target_framework: tuple[str, str] | None = None,
+) -> tuple[str, str]:
+    if mode not in ALL_UNANSWERABLE_MODES:
+        raise ValueError(f"Unknown unanswerable mode: {mode!r}")
     system_prompt = (
-        "You write plausible, concise unanswerable technical questions about FastAPI or Pydantic. "
+        "You write plausible, self-contained, genuinely unanswerable technical questions about FastAPI or Pydantic. "
         "Output ONLY a single question with no preamble, quotes, or numbering."
     )
-    mode_desc = {
+    fw_name, fw_examples = target_framework or EXTERNAL_FRAMEWORK_TARGETS[0]
+    mode_rules = {
         "invented_parameter": (
-            "asks about a single invented parameter or option on a real FastAPI or Pydantic API that does not exist"
+            "Category: invented_parameter.\n"
+            "- Invent ONE plausible Python keyword argument (formatted as `param=value` or `param`, never `param=` with nothing after `=`) "
+            "or `ConfigDict` key on a REAL named FastAPI or Pydantic API (`Depends()`, `FastAPI()`, `Query()`, "
+            "`APIRouter()`, `BaseModel.model_dump()`, `ConfigDict`, `Field()`, or `create_model()`).\n"
+            "- API-responsibility alignment is STRICT: the invented parameter MUST match what that API handles "
+            "(e.g., `Query()` only takes URL query parsing/validation options like `coerce_empty=False`—NEVER cookie, JSON encoder, security, or database settings; "
+            "`Depends()` only takes dependency resolution/caching/concurrency options; `ConfigDict`/`Field()`/`model_dump()` only take schema validation/serialization options).\n"
+            "- Choose a parameter name that does NOT exist in FastAPI or Pydantic.\n"
+            "- NEVER invent arbitrary OpenAPI `x-*` extension keys or Swagger UI dictionary keys.\n"
+            "- Ask ONE direct usage question (e.g. 'What does passing `...` to ... do?'); NEVER say 'What happens if ... accepts'."
         ),
         "other_framework": (
-            "asks about a single feature from another framework (such as Django, Flask, or Express) falsely attributed to FastAPI or Pydantic"
-        ),
-        "different_release": (
-            "asks about a single feature from a different release than the pinned corpus tags (FastAPI 0.168.3 and Pydantic v2.14.4), "
-            "such as a removed Pydantic v1 behavior or an unreleased option not present in those versions"
+            "Category: other_framework.\n"
+            f"- Explicitly target external framework: {fw_name} (e.g. {fw_examples}).\n"
+            f"- Ask ONE clear question about ONE genuine {fw_name} feature and ONE defined technical behavior "
+            "(conceptual comparison or native FastAPI/Pydantic support check, e.g., 'Does FastAPI support ...?' or 'Can FastAPI replicate ...?').\n"
+            "- NEVER invent runtime integrations between separate frameworks, and NEVER place one framework's request globals, hooks, "
+            "or middleware inside another framework's route/runtime (such as running Flask `flask.g` or `before_request` inside a FastAPI route).\n"
+            "- NEVER stack two clauses with ', and does ...?' or ', or can ...?'; ask exactly ONE question per candidate."
         ),
         "fastapi_pydantic_mixup": (
-            "asks about a single FastAPI/Pydantic mix-up (applying a FastAPI-only routing/dependency concept to Pydantic or vice versa)"
+            "Category: fastapi_pydantic_mixup.\n"
+            "- Explicitly name TWO REAL APIs: one FastAPI API (`Depends`, `APIRouter`, `response_class`, `app.dependency_overrides`, "
+            "`BackgroundTasks`, `Query`, `Header`) and one Pydantic API (`BaseModel`, `ConfigDict`, `Field`, `@field_validator`, "
+            "`@model_validator`, `TypeAdapter`, `model_dump`, `create_model`).\n"
+            "- Ask about a plausible but unsupported interchange or responsibility between those two real APIs "
+            "(never invent fake API names like 'Pydantic str validator')."
         ),
     }[mode]
     user_prompt = (
-        f"Write ONE short developer question (max 20 words) about FastAPI or Pydantic that is genuinely UNANSWERABLE from FastAPI 0.168.3 and Pydantic v2.14.4 docs.\n"
-        f"Required category: {mode_desc}.\n"
-        f"Topic hint: {topic_hint}.\n"
+        f"Write ONE short, self-contained developer question (strictly under 20 words) that is genuinely UNANSWERABLE from FastAPI and Pydantic docs.\n"
+        f"{mode_rules}\n"
+        f"Broad domain context (do NOT force-combine unrelated subtopics): {topic_hint}.\n"
         f"Style: {style}.\n"
         f"Strict rules:\n"
-        f"- NEVER ask a question whose answer is a real documented feature in FastAPI 0.168.3 or Pydantic v2.14.4.\n"
-        f"- Ask about ONE single missing thing (do not stack ideas with 'and').\n"
-        f"- Name FastAPI or Pydantic explicitly; at most 20 words.\n"
+        f"- Ask ONE central technical question; NEVER stack multiple questions or introduce an unrelated API in a second clause.\n"
+        f"- Focus on ONE coherent technical misconception with a plausible technical premise.\n"
+        f"- NEVER combine unrelated documentation topics just to force an unanswerable question.\n"
+        f"- NEVER ask about a real documented feature.\n"
+        f"- NEVER use version numbers (such as 0.168.3, v2.14.4, v1, v2) as a shortcut for negatives.\n"
+        f"- Keep strictly under 20 words.\n"
         f"- NEVER say 'the function', 'the example', 'the app', 'the passage', 'the docs', 'this example', 'invented', or 'unanswerable'."
     )
     return system_prompt, user_prompt
@@ -518,7 +825,7 @@ def generate_candidates(
         seed=seed,
     )
 
-    eligible_topics = [p["title"] for p in eligible]
+    eligible_topics = extract_broad_topic_hints(eligible)
     rng.shuffle(eligible_topics)
 
     planned_jobs: list[dict[str, Any]] = []
@@ -535,20 +842,40 @@ def generate_candidates(
             }
         )
 
+    seen_fw_signatures: list[tuple[str, frozenset[str]]] = []
+    existing_other_fw_count = 0
+    for c in existing_candidates:
+        if c.get("suggested_qtype") != "unanswerable":
+            continue
+        cat = c.get("category")
+        sig = _extract_framework_signature(str(c.get("question", "")))
+        if cat == "other_framework" or (cat is None and sig is not None):
+            existing_other_fw_count += 1
+            if sig is not None:
+                seen_fw_signatures.append(sig)
+
+    other_fw_idx = (seed + existing_other_fw_count) % len(EXTERNAL_FRAMEWORK_TARGETS)
     for idx in range(unanswerable_count):
         mode = UNANSWERABLE_MODES[idx % len(UNANSWERABLE_MODES)]
         style = STYLES[idx % len(STYLES)]
         topic = eligible_topics[idx % len(eligible_topics)] if eligible_topics else "FastAPI and Pydantic"
-        sys_p, usr_p = build_unanswerable_prompt(topic, mode, style)
+        target_fw = None
+        if mode == "other_framework":
+            target_fw = EXTERNAL_FRAMEWORK_TARGETS[other_fw_idx % len(EXTERNAL_FRAMEWORK_TARGETS)]
+            other_fw_idx += 1
+        sys_p, usr_p = build_unanswerable_prompt(topic, mode, style, target_framework=target_fw)
         planned_jobs.append(
             {
                 "qtype": "unanswerable",
+                "unanswerable_category": mode,
                 "gold_ids": [],
                 "source_passage_text": None,
                 "system_prompt": sys_p,
                 "user_prompt": usr_p,
             }
         )
+
+    corpus_text_lower = "\n".join(str(p.get("text", "")) for p in passages).lower()
 
     cache = SQLiteLLMCache(cache_db_path)
     try:
@@ -639,13 +966,32 @@ def generate_candidates(
             usage_stats["total_tokens"] += int(res.get("total_tokens", 0))
 
             question = _clean_generated_question(res["response_text"])
-            rej_reasons = check_hard_rejection(question)
+            if job["qtype"] == "unanswerable":
+                cat = str(job.get("unanswerable_category", ""))
+                rej_reasons = check_unanswerable_gates(
+                    question,
+                    cat,
+                    corpus_text_lower=corpus_text_lower,
+                    seen_framework_signatures=seen_fw_signatures,
+                )
+            else:
+                rej_reasons = check_hard_rejection(question)
             if rej_reasons:
                 usage_stats["hard_rejected"] += 1
                 usage_stats["hard_rejection_reasons"].append(
-                    {"qtype": job["qtype"], "reasons": rej_reasons, "question": question}
+                    {
+                        "qtype": job["qtype"],
+                        "category": job.get("unanswerable_category"),
+                        "reasons": rej_reasons,
+                        "question": question,
+                    }
                 )
                 continue
+
+            if job["qtype"] == "unanswerable" and job.get("unanswerable_category") == "other_framework":
+                sig = _extract_framework_signature(question)
+                if sig is not None:
+                    seen_fw_signatures.append(sig)
 
             while f"cand_{next_num:04d}" in used_ids:
                 next_num += 1
@@ -662,6 +1008,7 @@ def generate_candidates(
                 "status": "pending",
             }
             if job["qtype"] == "unanswerable":
+                record["category"] = job["unanswerable_category"]
                 hits = keyword_search_top_k(question, passages, k=5, include_text_top_n=2)
                 likely_ans = any(
                     float(h.get("content_overlap", 0.0)) >= LIKELY_ANSWERABLE_OVERLAP
