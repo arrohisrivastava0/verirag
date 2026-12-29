@@ -1086,7 +1086,11 @@ def run_auto_triage(
         for c in candidates
         if c.get("status") == "pending"
         and str(c.get("candidate_id")) not in done_ids
-        and (qtype_filter is None or str(c.get("suggested_qtype", "")) == qtype_filter)
+        and (
+            qtype_filter is None
+            or (qtype_filter == "answerable" and str(c.get("suggested_qtype", "")) != "unanswerable")
+            or (qtype_filter != "answerable" and str(c.get("suggested_qtype", "")) == qtype_filter)
+        )
     ]
     if limit is not None:
         pending = pending[:limit]
@@ -1488,7 +1492,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--env", type=Path, default=Path(".env"))
     parser.add_argument("--model", default=JUDGE_MODEL)
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--qtype", default=None, help="Optional suggested_qtype filter (e.g. unanswerable).")
+    parser.add_argument("--qtype", default=None, help="Optional suggested_qtype filter (e.g. unanswerable, answerable).")
     args = parser.parse_args(argv)
 
     summary = run_auto_triage(
