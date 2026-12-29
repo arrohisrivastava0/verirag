@@ -499,6 +499,144 @@ def build_unanswerable_deep_verify_prompt(
     return system_prompt, user_prompt
 
 
+def build_unanswerable_expand_terms_prompt(
+    candidate: dict[str, Any],
+    main_intent: str,
+    api_tokens: list[str],
+) -> tuple[str, str]:
+    """Ask judge for 5 likely FastAPI/Pydantic documentation terms for second-pass retrieval."""
+    system_prompt = (
+        "You are a FastAPI and Pydantic documentation search specialist. Given a question and its main intent, "
+        "propose 5 real FastAPI/Pydantic API identifiers, parameters, decorators, or documentation terms that a real "
+        "answer in the official docs would contain. Return valid JSON ONLY."
+    )
+    user_prompt = (
+        f"Candidate ID: {candidate['candidate_id']}\n"
+        f"Question: {candidate['question']}\n"
+        f"Main intent: {main_intent}\n"
+        f"Extracted API and parameter tokens: {json.dumps(api_tokens)}\n\n"
+        "Respond with a single JSON object:\n"
+        '- "expanded_terms": array of exactly 5 distinct documentation terms or API/parameter identifiers '
+        '(e.g. ["openapi_extra", "APIRoute", ...]) that a real answer would likely contain\n'
+    )
+    return system_prompt, user_prompt
+
+
+def grep_corpus_terms(
+    terms: list[str],
+    passages: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Run plain corpus-wide case-insensitive regex counts for each expanded term."""
+    results: dict[str, dict[str, Any]] = {}
+    for raw_term in terms:
+        term = str(raw_term).strip()
+        if not term or term in results:
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", term):
+            pat = re.compile(rf"\b{re.escape(term)}\b", re.IGNORECASE)
+        else:
+            pat = re.compile(re.escape(term), re.IGNORECASE)
+
+        passage_count = 0
+        occurrences = 0
+        matching_ids: list[str] = []
+        for p in passages:
+            hay = f"{p.get('title', '')}\n{p.get('text', '')}"
+            matches = pat.findall(hay)
+            if matches:
+                passage_count += 1
+                occurrences += len(matches)
+                matching_ids.append(str(p["id"]))
+        results[term] = {
+            "passage_count": passage_count,
+            "occurrences": occurrences,
+            "matching_ids_sample": matching_ids[:5],
+        }
+    return results
+
+
+def merge_expanded_bm25_passages(
+    orig_hits: list[dict[str, Any]],
+    main_intent: str,
+    api_tokens: list[str],
+    expanded_terms: list[str],
+    passages: list[dict[str, Any]],
+    corpus_by_id: dict[str, dict[str, Any]],
+    top_n: int = 15,
+) -> list[dict[str, Any]]:
+    """Run BM25 for main_intent, API/param tokens, and expanded terms; merge to top_n unique passages."""
+    ranked_lists: list[list[dict[str, Any]]] = [orig_hits]
+    if main_intent.strip():
+        ranked_lists.append(bm25_search_top_k(main_intent, passages, k=10))
+    if api_tokens:
+        ranked_lists.append(bm25_search_top_k(" ".join(api_tokens), passages, k=10))
+    for term in expanded_terms:
+        t = str(term).strip()
+        if t:
+            ranked_lists.append(bm25_search_top_k(t, passages, k=10))
+
+    merged_ids: list[str] = []
+    seen: set[str] = set()
+    max_len = max((len(lst) for lst in ranked_lists), default=0)
+    for rank_idx in range(max_len):
+        for lst in ranked_lists:
+            if rank_idx >= len(lst):
+                continue
+            pid = str(lst[rank_idx]["id"])
+            if pid in corpus_by_id and pid not in seen:
+                seen.add(pid)
+                merged_ids.append(pid)
+                if len(merged_ids) >= top_n:
+                    return [corpus_by_id[p] for p in merged_ids]
+    return [corpus_by_id[p] for p in merged_ids]
+
+
+def build_unanswerable_merged_check_prompt(
+    candidate: dict[str, Any],
+    main_intent: str,
+    expanded_terms: list[str],
+    term_counts: dict[str, dict[str, Any]],
+    merged_passages: list[dict[str, Any]],
+) -> tuple[str, str]:
+    """Build answer-attempt + expanded real-API intent check prompt on the merged top 15 passages."""
+    passage_blocks = [
+        f"--- PASSAGE {p['id']} (title: {p.get('title', '')}) ---\n{p.get('text', '')}"
+        for p in merged_passages
+    ]
+    passages_str = "\n\n".join(passage_blocks)
+    counts_summary = {
+        t: {
+            "passage_count": term_counts.get(t, {}).get("passage_count", 0),
+            "occurrences": term_counts.get(t, {}).get("occurrences", 0),
+        }
+        for t in expanded_terms
+    }
+    system_prompt = (
+        "You are a strict adversarial RAG verifier. Using ONLY the merged 15 documentation passages below, "
+        "attempt to answer the question and check whether any expanded real API identifier appears in a passage "
+        "that addresses the question's main intent. Return valid JSON ONLY."
+    )
+    user_prompt = (
+        f"Candidate ID: {candidate['candidate_id']}\n"
+        f"Question: {candidate['question']}\n"
+        f"Main intent: {main_intent}\n"
+        f"Expanded documentation terms & corpus counts: {json.dumps(counts_summary)}\n\n"
+        f"Merged top {len(merged_passages)} unique BM25 passages:\n{passages_str}\n\n"
+        "Respond with a single JSON object with keys:\n"
+        '- "can_answer": "full" | "partial" | "none" (try to answer using ONLY these merged passages)\n'
+        '- "addresses_main_intent": boolean (true if the attempt partially or fully addresses the main intent)\n'
+        '- "answer_attempt": string (grounded answer quoting supporting sentences, or "" if "none")\n'
+        '- "quoted_support": array of exact verbatim quotes from the passages ([] if "none")\n'
+        '- "expanded_real_api_hits": array of objects {"term": str, "is_real_api_identifier": bool, "passage_id": str, "addresses_main_intent": bool} '
+        'for expanded terms appearing in the corpus\n'
+        '- "any_expanded_real_api_addresses_intent": boolean (true if ANY real API identifier from expanded_terms appears in a passage addressing the main intent)\n'
+        '- "missing_thing": string (ONE short phrase naming what docs lack if still unanswerable; "" if answered/addressed)\n'
+        '- "confidence": number between 0.0 and 1.0\n'
+        '- "explanation": string (explain what the merged passages show or what remains missing)\n'
+    )
+    return system_prompt, user_prompt
+
+
 def build_unanswerable_shorten_prompt(
     candidate: dict[str, Any],
     top_passages: list[dict[str, Any]],
@@ -643,6 +781,10 @@ def evaluate_unanswerable_decision(
     orig_draft_question: str | None = None,
     verify_obj: dict[str, Any] | None = None,
     top_hit_ids: list[str] | None = None,
+    merged_obj: dict[str, Any] | None = None,
+    expanded_terms: list[str] | None = None,
+    term_counts: dict[str, dict[str, Any]] | None = None,
+    merged_hit_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Apply judge output, answer-attempt, intent, version, hypothetical, mixup, dup, and cap gates."""
     orig_q = (orig_draft_question if orig_draft_question is not None else str(candidate["question"])).strip()
@@ -741,6 +883,44 @@ def evaluate_unanswerable_decision(
         if not rejection_reasons and not missing_thing:
             rejection_reasons.append("missing_thing_not_provided")
 
+    matched_real_api_terms: list[dict[str, Any]] = []
+    if merged_obj is not None:
+        m_can = str(merged_obj.get("can_answer", "none")).strip().lower()
+        m_addr = bool(merged_obj.get("addresses_main_intent", False))
+        m_attempt = str(merged_obj.get("answer_attempt") or "").strip()
+        m_quoted = [str(s) for s in (merged_obj.get("quoted_support") or []) if str(s).strip()]
+        if "confidence" in merged_obj and merged_obj["confidence"] is not None:
+            confidence = min(confidence, float(merged_obj["confidence"]))
+        if str(merged_obj.get("missing_thing") or "").strip():
+            missing_thing = str(merged_obj["missing_thing"]).strip()
+        if str(merged_obj.get("explanation") or "").strip():
+            explanation = str(merged_obj["explanation"]).strip()
+
+        if m_can in ("full", "partial") or m_addr or (m_can != "none" and bool(m_attempt)):
+            if "answer_attempt_succeeded" not in rejection_reasons:
+                rejection_reasons.append("answer_attempt_succeeded")
+            answer_attempt_info = {
+                "can_answer": m_can,
+                "addresses_main_intent": m_addr,
+                "answer_attempt": m_attempt,
+                "quoted_support": m_quoted,
+            }
+
+        for h in merged_obj.get("expanded_real_api_hits") or []:
+            if not isinstance(h, dict):
+                continue
+            if bool(h.get("is_real_api_identifier")) and bool(h.get("addresses_main_intent")):
+                term_name = str(h.get("term") or "").strip()
+                tc_count = (term_counts or {}).get(term_name, {}).get("passage_count", 0)
+                if tc_count > 0 or (term_name and term_name.lower() in corpus_text_lower):
+                    matched_real_api_terms.append(h)
+
+        if bool(merged_obj.get("any_expanded_real_api_addresses_intent", False)) or matched_real_api_terms:
+            rejection_reasons.append("expanded_real_api_addresses_intent")
+
+        if not rejection_reasons and not missing_thing:
+            rejection_reasons.append("missing_thing_not_provided")
+
     if confidence < CONFIDENCE_THRESHOLD:
         uncertain_reasons.append(f"low_confidence:{confidence:.2f}")
 
@@ -778,6 +958,10 @@ def evaluate_unanswerable_decision(
         "main_intent": main_intent,
         "unsupported_claim": unsupported_claim,
         "judge_explanation": explanation or None,
+        "expanded_terms": list(expanded_terms or []),
+        "expanded_term_counts": term_counts or {},
+        "merged_passage_ids": list(merged_hit_ids or []),
+        "matched_real_api_terms": matched_real_api_terms,
     }
 
 
@@ -1092,6 +1276,92 @@ def run_auto_triage(
                                 "extra_gold_ids": [],
                                 "confidence": 0.0,
                             }
+                            verify_obj_u = None
+
+                        if verify_obj_u is not None and not outcome["rejection_reasons"]:
+                            intent_str = str(verify_obj_u.get("main_intent") or "").strip()
+                            api_toks = extract_api_param_keys(str(eval_cand_u["question"]))
+                            sys_e, usr_e = build_unanswerable_expand_terms_prompt(
+                                eval_cand_u, intent_str, api_toks
+                            )
+                            try:
+                                res_e, hit_e, api_key = _execute_cached_judge(
+                                    cache, caller, api_key, env_path, model, temperature,
+                                    reasoning_effort, max_tokens, sys_e, usr_e, stats, llm_fn, sleep_fn,
+                                )
+                            except DailyQuotaExceededError:
+                                stats["stopped_on_quota"] = True
+                                print(
+                                    f"Daily Groq quota reached after triaging {stats['processed']} new candidate(s). "
+                                    f"Progress saved to {triage_path}. Resume with:\n  {stats['resume_command']}"
+                                )
+                                break
+                            call_records.append((res_e, hit_e))
+                            try:
+                                expand_obj = parse_json_object(str(res_e.get("response_text", "")))
+                                expanded_terms = [
+                                    str(t).strip()
+                                    for t in (expand_obj.get("expanded_terms") or [])
+                                    if str(t).strip()
+                                ][:5]
+                                term_counts = grep_corpus_terms(expanded_terms, passages)
+                                merged_passages = merge_expanded_bm25_passages(
+                                    verify_hits,
+                                    intent_str,
+                                    api_toks,
+                                    expanded_terms,
+                                    passages,
+                                    corpus_by_id,
+                                    top_n=15,
+                                )
+                                merged_ids = [str(p["id"]) for p in merged_passages]
+                                sys_m, usr_m = build_unanswerable_merged_check_prompt(
+                                    eval_cand_u, intent_str, expanded_terms, term_counts, merged_passages
+                                )
+                                try:
+                                    res_m, hit_m, api_key = _execute_cached_judge(
+                                        cache, caller, api_key, env_path, model, temperature,
+                                        reasoning_effort, max_tokens, sys_m, usr_m, stats, llm_fn, sleep_fn,
+                                    )
+                                except DailyQuotaExceededError:
+                                    stats["stopped_on_quota"] = True
+                                    print(
+                                        f"Daily Groq quota reached after triaging {stats['processed']} new candidate(s). "
+                                        f"Progress saved to {triage_path}. Resume with:\n  {stats['resume_command']}"
+                                    )
+                                    break
+                                call_records.append((res_m, hit_m))
+                                merged_obj = parse_json_object(str(res_m.get("response_text", "")))
+                                followup_judge_obj = merged_obj
+                                outcome = evaluate_unanswerable_decision(
+                                    eval_cand_u,
+                                    eval_judge_u,
+                                    corpus_text_lower,
+                                    accepted_questions,
+                                    api_param_counts,
+                                    orig_draft_question=orig_q,
+                                    verify_obj=verify_obj_u,
+                                    top_hit_ids=[h["id"] for h in verify_hits],
+                                    merged_obj=merged_obj,
+                                    expanded_terms=expanded_terms,
+                                    term_counts=term_counts,
+                                    merged_hit_ids=merged_ids,
+                                )
+                            except ValueError as exc_em:
+                                outcome = {
+                                    "question": str(eval_cand_u["question"]).strip(),
+                                    "rewritten_question": (
+                                        str(eval_cand_u["question"]).strip()
+                                        if str(eval_cand_u["question"]).strip().lower() != orig_q.lower()
+                                        else None
+                                    ),
+                                    "auto_decision": "uncertain",
+                                    "auto_reason": f"judge_expand_merged_parse_error: {exc_em}",
+                                    "rejection_reasons": [],
+                                    "auto_gold_ids": [],
+                                    "extra_gold_ids": [],
+                                    "confidence": 0.0,
+                                }
                     else:
                         outcome = pre_outcome
             else:
@@ -1190,6 +1460,14 @@ def run_auto_triage(
                     triage_record["unsupported_claim"] = outcome["unsupported_claim"]
                 if outcome.get("judge_explanation") is not None:
                     triage_record["judge_explanation"] = outcome["judge_explanation"]
+                if outcome.get("expanded_terms"):
+                    triage_record["expanded_terms"] = outcome["expanded_terms"]
+                if outcome.get("expanded_term_counts"):
+                    triage_record["expanded_term_counts"] = outcome["expanded_term_counts"]
+                if outcome.get("merged_passage_ids"):
+                    triage_record["merged_passage_ids"] = outcome["merged_passage_ids"]
+                if outcome.get("matched_real_api_terms"):
+                    triage_record["matched_real_api_terms"] = outcome["matched_real_api_terms"]
             append_jsonl(triage_path, triage_record)
             stats["processed"] += 1
             stats["decisions"][outcome["auto_decision"]] += 1

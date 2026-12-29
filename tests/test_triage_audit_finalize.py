@@ -388,6 +388,22 @@ def test_auto_triage_unanswerable_jaccard_cap_and_quota_resume(tmp_path: Path, c
                     "explanation": "Parameter is not documented.",
                 }
             )
+        if "Respond with a single JSON object:\n- \"expanded_terms\"" in usr_p:
+            return _judge_reply({"expanded_terms": ["nonexistent_term_a", "nonexistent_term_b", "nonexistent_term_c", "nonexistent_term_d", "nonexistent_term_e"]})
+        if "Merged top " in usr_p:
+            return _judge_reply(
+                {
+                    "can_answer": "none",
+                    "addresses_main_intent": False,
+                    "answer_attempt": "",
+                    "quoted_support": [],
+                    "expanded_real_api_hits": [],
+                    "any_expanded_real_api_addresses_intent": False,
+                    "missing_thing": "missing undocumented parameter",
+                    "confidence": 0.90,
+                    "explanation": "Merged passages still lack the parameter.",
+                }
+            )
         return _judge_reply(
             {
                 "answers_any": False,
@@ -441,7 +457,8 @@ def test_auto_triage_unanswerable_jaccard_cap_and_quota_resume(tmp_path: Path, c
     assert report["total_triaged"] == 6
     assert report["accepted_total"] == 3
     assert report["by_decision"]["reject"] == 3
-    assert report["token_usage"]["total_tokens"] == 9 * 170
+    # u1, u2, u6 each make 4 calls (screen + deep_verify + expand + merged) + u3, u4, u5 make 1 call = 15 calls
+    assert report["token_usage"]["total_tokens"] == 15 * 170
 
 
 def test_draft_hard_three_call_verification_mixup_and_gate(tmp_path: Path) -> None:
@@ -850,6 +867,22 @@ def test_auto_triage_extra_gold_understandability_recheck_and_unans_shorten(tmp_
                 }
             )
         if "Candidate ID: cand_short_ok\n" in usr_p:
+            if "Respond with a single JSON object:\n- \"expanded_terms\"" in usr_p:
+                return _judge_reply({"expanded_terms": ["allow_uuid", "uuid_mode", "ConfigDict", "UUID", "Query"]})
+            if "Merged top " in usr_p:
+                return _judge_reply(
+                    {
+                        "can_answer": "none",
+                        "addresses_main_intent": False,
+                        "answer_attempt": "",
+                        "quoted_support": [],
+                        "expanded_real_api_hits": [{"term": "ConfigDict", "is_real_api_identifier": True, "passage_id": "pydantic/concepts/config::0", "addresses_main_intent": False}],
+                        "any_expanded_real_api_addresses_intent": False,
+                        "missing_thing": "allow_uuid option in ConfigDict",
+                        "confidence": 0.95,
+                        "explanation": "Still absent from merged passages.",
+                    }
+                )
             if "Answer attempt over all 10 passages:" in usr_p:
                 return _judge_reply(
                     {
@@ -921,8 +954,8 @@ def test_auto_triage_extra_gold_understandability_recheck_and_unans_shorten(tmp_
         llm_fn=mock_llm,
     )
     assert summary["processed"] == 5
-    # 1 call for cand_extra + 2 each for reask_ok/fail/short_fail + 3 for cand_short_ok (screen + shorten + deep_verify) = 10
-    assert summary["live_calls"] == 10
+    # 1 call for cand_extra + 2 each for reask_ok/fail/short_fail + 5 for cand_short_ok = 12
+    assert summary["live_calls"] == 12
 
     triaged = {r["candidate_id"]: r for r in auto_triage.load_jsonl(triage_path)}
     assert triaged["cand_extra"]["auto_decision"] == "edit_accept"
@@ -1039,6 +1072,22 @@ def test_unanswerable_deep_verify_version_hypothetical_and_mixup_rules(tmp_path:
 
     def mock_llm(**kwargs: Any) -> dict[str, Any]:
         usr_p = kwargs["user_prompt"]
+        if "Respond with a single JSON object:\n- \"expanded_terms\"" in usr_p:
+            return _judge_reply({"expanded_terms": ["Depends", "ConfigDict", "APIRouter", "timeout", "max_retries"]})
+        if "Merged top " in usr_p:
+            return _judge_reply(
+                {
+                    "can_answer": "none",
+                    "addresses_main_intent": False,
+                    "answer_attempt": "",
+                    "quoted_support": [],
+                    "expanded_real_api_hits": [],
+                    "any_expanded_real_api_addresses_intent": False,
+                    "missing_thing": "undocumented timeout/max_retries option on Depends",
+                    "confidence": 0.94,
+                    "explanation": "Not documented in merged passages.",
+                }
+            )
         if "Answer attempt over all 10 passages:" in usr_p:
             if "Candidate ID: u_attempt\n" in usr_p:
                 return _judge_reply(
@@ -1169,3 +1218,146 @@ def test_unanswerable_deep_verify_version_hypothetical_and_mixup_rules(tmp_path:
     assert triaged["u_mixup_ok"]["auto_decision"] == "accept"
     assert triaged["u_mixup_ok"]["unsupported_claim"] == "Pydantic ConfigDict does not configure FastAPI APIRouter CORS headers"
     assert len(triaged["u_mixup_ok"]["evidence"]) == 3
+
+
+def test_unanswerable_expansion_finds_hidden_answering_passage(tmp_path: Path) -> None:
+    """Rejects unanswerable when answering passage is only reachable via an expanded doc term."""
+    passages = []
+    # 12 distractor passages sharing surface words ("property", "route", "schema", "decorator", "openapi")
+    # so top-10 BM25 on the question is completely filled by distractors.
+    for i in range(12):
+        passages.append(
+            {
+                "id": f"fastapi/distractor::{i}",
+                "source": "fastapi",
+                "title": f"Distractor {i} > OpenAPI Schema Route Property Decorator",
+                "text": (
+                    f"FastAPI OpenAPI schema route property decorator overview part {i}. "
+                    "Use app.openapi() to adjust global OpenAPI schema metadata, tags, and route property docs "
+                    "across your application decorator definitions."
+                ),
+                "short": False,
+                "in_cluster": False,
+            }
+        )
+    # Hidden answering passage shares NONE of "property", "route", "schema", "decorator", "x-mergeable";
+    # only contains the expanded API identifier `openapi_extra`.
+    hidden_pid = "fastapi/tutorial/path-operation-advanced-configuration::hidden"
+    passages.append(
+        {
+            "id": hidden_pid,
+            "source": "fastapi",
+            "title": "Path Operation Advanced Configuration",
+            "text": (
+                "FastAPI supports `openapi_extra` to inject arbitrary custom keys such as extension fields "
+                "directly into an individual endpoint specification."
+            ),
+            "short": False,
+            "in_cluster": False,
+        }
+    )
+
+    corpus_path = tmp_path / "corpus.jsonl"
+    _write_jsonl(corpus_path, passages)
+    questions_path = tmp_path / "questions.jsonl"
+    questions_path.write_text("", encoding="utf-8")
+    triage_path = tmp_path / "triage.jsonl"
+    cache_db = tmp_path / "cache.sqlite"
+    candidates_path = tmp_path / "candidates.jsonl"
+
+    candidates = [
+        {
+            "candidate_id": "cand_hidden_ans",
+            "question": "How to add an 'x-mergeable' property to a FastAPI route's OpenAPI schema?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "status": "pending",
+        }
+    ]
+    _write_jsonl(candidates_path, candidates)
+
+    def mock_llm(**kwargs: Any) -> dict[str, Any]:
+        usr_p = kwargs["user_prompt"]
+        if "Respond with a single JSON object:\n- \"expanded_terms\"" in usr_p:
+            return _judge_reply(
+                {
+                    "expanded_terms": [
+                        "openapi_extra",
+                        "APIRoute",
+                        "generate_unique_id",
+                        "custom_openapi",
+                        "include_in_schema",
+                    ]
+                }
+            )
+        if "Merged top " in usr_p:
+            # Verify the hidden passage was unreachable initially, yet reached the merged set via `openapi_extra`
+            assert hidden_pid in usr_p
+            return _judge_reply(
+                {
+                    "can_answer": "partial",
+                    "addresses_main_intent": True,
+                    "answer_attempt": "Pass `openapi_extra` to inject custom keys into the endpoint specification.",
+                    "quoted_support": [
+                        "FastAPI supports `openapi_extra` to inject arbitrary custom keys such as extension fields directly into an individual endpoint specification."
+                    ],
+                    "expanded_real_api_hits": [
+                        {
+                            "term": "openapi_extra",
+                            "is_real_api_identifier": True,
+                            "passage_id": hidden_pid,
+                            "addresses_main_intent": True,
+                        }
+                    ],
+                    "any_expanded_real_api_addresses_intent": True,
+                    "missing_thing": "",
+                    "confidence": 0.94,
+                    "explanation": "Found `openapi_extra` passage via expanded term retrieval.",
+                }
+            )
+        if "Answer attempt over all 10 passages:" in usr_p:
+            # Assert top-10 on original question ONLY saw distractors, NOT the hidden passage
+            assert hidden_pid not in usr_p
+            return _judge_reply(
+                {
+                    "can_answer": "none",
+                    "addresses_main_intent": False,
+                    "answer_attempt": "",
+                    "quoted_support": [],
+                    "main_intent": "add custom x-mergeable extension key to route",
+                    "top5_intent_documented": {},
+                    "confused_two_api_premise": False,
+                    "unsupported_claim": "",
+                    "missing_thing": "per-route OpenAPI extension option",
+                    "confidence": 0.90,
+                    "explanation": "Top 10 distractors only mention global app.openapi().",
+                }
+            )
+        return _judge_reply(
+            {
+                "answers_any": False,
+                "answering_passages": {},
+                "is_natural": True,
+                "confidence": 0.92,
+                "reason": "Top 10 hits do not mention route extensions.",
+            }
+        )
+
+    summary = auto_triage.run_auto_triage(
+        candidates_path=candidates_path,
+        triage_path=triage_path,
+        corpus_path=corpus_path,
+        questions_path=questions_path,
+        cache_db_path=cache_db,
+        llm_fn=mock_llm,
+    )
+    assert summary["processed"] == 1
+    assert summary["decisions"] == {"reject": 1}
+
+    rec = auto_triage.load_jsonl(triage_path)[0]
+    assert rec["auto_decision"] == "reject"
+    assert "answer_attempt_succeeded" in rec["rejection_reasons"]
+    assert "expanded_real_api_addresses_intent" in rec["rejection_reasons"]
+    assert hidden_pid in rec["merged_passage_ids"]
+    assert rec["expanded_term_counts"]["openapi_extra"]["passage_count"] == 1
+    assert "openapi_extra" in rec["answer_attempt"]["answer_attempt"]
