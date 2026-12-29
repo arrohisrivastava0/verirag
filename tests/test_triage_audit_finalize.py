@@ -365,12 +365,29 @@ def test_auto_triage_unanswerable_jaccard_cap_and_quota_resume(tmp_path: Path, c
     quota_state = {"triggered": False}
 
     def mock_llm(**kwargs: Any) -> dict[str, Any]:
-        if "Candidate ID: cand_u6\n" in kwargs["user_prompt"] and not quota_state["triggered"]:
+        usr_p = kwargs["user_prompt"]
+        if "Candidate ID: cand_u6\n" in usr_p and not quota_state["triggered"]:
             quota_state["triggered"] = True
             resp = requests.Response()
             resp.status_code = 429
             resp._content = b'{"error": {"message": "Rate limit reached: tokens per day (TPD)"}}'
             raise requests.HTTPError("429 Too Many Requests", response=resp)
+        if "Answer attempt over all 10 passages:" in usr_p:
+            return _judge_reply(
+                {
+                    "can_answer": "none",
+                    "addresses_main_intent": False,
+                    "answer_attempt": "",
+                    "quoted_support": [],
+                    "main_intent": "configure missing parameter",
+                    "top5_intent_documented": {},
+                    "confused_two_api_premise": False,
+                    "unsupported_claim": "",
+                    "missing_thing": "missing undocumented parameter",
+                    "confidence": 0.90,
+                    "explanation": "Parameter is not documented.",
+                }
+            )
         return _judge_reply(
             {
                 "answers_any": False,
@@ -424,7 +441,7 @@ def test_auto_triage_unanswerable_jaccard_cap_and_quota_resume(tmp_path: Path, c
     assert report["total_triaged"] == 6
     assert report["accepted_total"] == 3
     assert report["by_decision"]["reject"] == 3
-    assert report["token_usage"]["total_tokens"] == 6 * 170
+    assert report["token_usage"]["total_tokens"] == 9 * 170
 
 
 def test_draft_hard_three_call_verification_mixup_and_gate(tmp_path: Path) -> None:
@@ -833,6 +850,22 @@ def test_auto_triage_extra_gold_understandability_recheck_and_unans_shorten(tmp_
                 }
             )
         if "Candidate ID: cand_short_ok\n" in usr_p:
+            if "Answer attempt over all 10 passages:" in usr_p:
+                return _judge_reply(
+                    {
+                        "can_answer": "none",
+                        "addresses_main_intent": False,
+                        "answer_attempt": "",
+                        "quoted_support": [],
+                        "main_intent": "enable allow_uuid flag in ConfigDict",
+                        "top5_intent_documented": {},
+                        "confused_two_api_premise": False,
+                        "unsupported_claim": "",
+                        "missing_thing": "allow_uuid option in ConfigDict",
+                        "confidence": 0.95,
+                        "explanation": "allow_uuid option does not exist.",
+                    }
+                )
             if "shorter_question" in usr_p:
                 return _judge_reply(
                     {
@@ -888,8 +921,8 @@ def test_auto_triage_extra_gold_understandability_recheck_and_unans_shorten(tmp_
         llm_fn=mock_llm,
     )
     assert summary["processed"] == 5
-    # 1 call for cand_extra + 2 each for cand_reask_ok, cand_reask_fail, cand_short_ok, cand_short_fail = 9 calls
-    assert summary["live_calls"] == 9
+    # 1 call for cand_extra + 2 each for reask_ok/fail/short_fail + 3 for cand_short_ok (screen + shorten + deep_verify) = 10
+    assert summary["live_calls"] == 10
 
     triaged = {r["candidate_id"]: r for r in auto_triage.load_jsonl(triage_path)}
     assert triaged["cand_extra"]["auto_decision"] == "edit_accept"
@@ -904,6 +937,235 @@ def test_auto_triage_extra_gold_understandability_recheck_and_unans_shorten(tmp_
 
     assert triaged["cand_short_ok"]["auto_decision"] == "edit_accept"
     assert len(triaged["cand_short_ok"]["question"].split()) < 20
+    assert triaged["cand_short_ok"]["missing_thing"] == "allow_uuid option in ConfigDict"
+    assert triaged["cand_short_ok"]["evidence"] == [
+        "pydantic/concepts/config::1",
+        "pydantic/concepts/config::0",
+    ]
 
     assert triaged["cand_short_fail"]["auto_decision"] == "reject"
     assert "not_under_20_words" in triaged["cand_short_fail"]["rejection_reasons"]
+
+
+def test_unanswerable_deep_verify_version_hypothetical_and_mixup_rules(tmp_path: Path) -> None:
+    corpus_path = _make_corpus(tmp_path)
+    questions_path = tmp_path / "questions.jsonl"
+    questions_path.write_text("", encoding="utf-8")
+    triage_path = tmp_path / "triage.jsonl"
+    cache_db = tmp_path / "cache.sqlite"
+    candidates_path = tmp_path / "candidates.jsonl"
+
+    candidates = [
+        # 1. Version rule failure ("Pydantic v2.14.4")
+        {
+            "candidate_id": "u_ver",
+            "question": "How can Pydantic v2.14.4 auto-resolve cyclic references without manual forward references?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "status": "pending",
+        },
+        # 2. Hypothetical rule failure ("what happens if ... accepts")
+        {
+            "candidate_id": "u_hyp1",
+            "question": "What happens if FastAPI Depends accepts a `timeout` parameter?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "category": "invented_parameter",
+            "status": "pending",
+        },
+        # 3. Hypothetical rule failure ("if X were")
+        {
+            "candidate_id": "u_hyp2",
+            "question": "What changes if `strict` mode were enabled on FastAPI Middleware?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "status": "pending",
+        },
+        # 4. Direct existence question ("Does X accept Y?") -> ALLOWED
+        {
+            "candidate_id": "u_exist_does",
+            "question": "Does FastAPI Depends accept a `timeout` parameter?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "category": "invented_parameter",
+            "status": "pending",
+        },
+        # 5. Direct existence question ("Is there a Z option in X?") -> ALLOWED
+        {
+            "candidate_id": "u_exist_is",
+            "question": "Is there a `max_retries` option in FastAPI Depends?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "category": "invented_parameter",
+            "status": "pending",
+        },
+        # 6. Answer-attempt succeeded -> REJECT and store answer_attempt
+        {
+            "candidate_id": "u_attempt",
+            "question": "Does Pydantic ConfigDict provide `audit_mode` handling?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "category": "invented_parameter",
+            "status": "pending",
+        },
+        # 7. Main-intent documented in top 5 hits -> REJECT
+        {
+            "candidate_id": "u_intent",
+            "question": "Can you configure unknown fields behavior using FastAPI `mystery_opt`?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "category": "invented_parameter",
+            "status": "pending",
+        },
+        # 8. Confused two-API mix-up premise without category='fastapi_pydantic_mixup' -> REJECT
+        {
+            "candidate_id": "u_confused",
+            "question": "How can I use Pydantic ConfigDict to set a FastAPI HTTP header?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "status": "pending",
+        },
+        # 9. Valid fastapi_pydantic_mixup with named unsupported_claim -> ACCEPT
+        {
+            "candidate_id": "u_mixup_ok",
+            "question": "Can Pydantic ConfigDict configure FastAPI APIRouter CORS headers?",
+            "suggested_qtype": "unanswerable",
+            "suggested_gold_ids": [],
+            "category": "fastapi_pydantic_mixup",
+            "status": "pending",
+        },
+    ]
+    _write_jsonl(candidates_path, candidates)
+
+    def mock_llm(**kwargs: Any) -> dict[str, Any]:
+        usr_p = kwargs["user_prompt"]
+        if "Answer attempt over all 10 passages:" in usr_p:
+            if "Candidate ID: u_attempt\n" in usr_p:
+                return _judge_reply(
+                    {
+                        "can_answer": "partial",
+                        "addresses_main_intent": True,
+                        "answer_attempt": "ConfigDict handles unknown fields via extra='forbid'.",
+                        "quoted_support": ["Pydantic models configure unknown input field handling through ConfigDict(extra='forbid')."],
+                        "main_intent": "configure unknown fields handling",
+                        "top5_intent_documented": {"pydantic/concepts/config::0": False},
+                        "confused_two_api_premise": False,
+                        "unsupported_claim": "",
+                        "missing_thing": "",
+                        "confidence": 0.90,
+                        "explanation": "Partially answered by ConfigDict.",
+                    }
+                )
+            if "Candidate ID: u_intent\n" in usr_p:
+                return _judge_reply(
+                    {
+                        "can_answer": "none",
+                        "addresses_main_intent": False,
+                        "answer_attempt": "",
+                        "quoted_support": [],
+                        "main_intent": "configure unknown fields behavior",
+                        "top5_intent_documented": {"pydantic/concepts/config::0": True},
+                        "confused_two_api_premise": False,
+                        "unsupported_claim": "",
+                        "missing_thing": "mystery_opt parameter",
+                        "confidence": 0.88,
+                        "explanation": "Intent already documented in top 5 passage.",
+                    }
+                )
+            if "Candidate ID: u_confused\n" in usr_p:
+                return _judge_reply(
+                    {
+                        "can_answer": "none",
+                        "addresses_main_intent": False,
+                        "answer_attempt": "",
+                        "quoted_support": [],
+                        "main_intent": "set HTTP header with ConfigDict",
+                        "top5_intent_documented": {},
+                        "confused_two_api_premise": True,
+                        "unsupported_claim": "ConfigDict setting FastAPI headers",
+                        "missing_thing": "ConfigDict HTTP header support",
+                        "confidence": 0.92,
+                        "explanation": "Confused mix-up of Pydantic ConfigDict and FastAPI response headers.",
+                    }
+                )
+            if "Candidate ID: u_mixup_ok\n" in usr_p:
+                return _judge_reply(
+                    {
+                        "can_answer": "none",
+                        "addresses_main_intent": False,
+                        "answer_attempt": "",
+                        "quoted_support": [],
+                        "main_intent": "configure APIRouter CORS via ConfigDict",
+                        "top5_intent_documented": {},
+                        "confused_two_api_premise": True,
+                        "unsupported_claim": "Pydantic ConfigDict does not configure FastAPI APIRouter CORS headers",
+                        "missing_thing": "ConfigDict CORS configuration on APIRouter",
+                        "confidence": 0.94,
+                        "explanation": "Docs do not support configuring APIRouter CORS via ConfigDict.",
+                    }
+                )
+            return _judge_reply(
+                {
+                    "can_answer": "none",
+                    "addresses_main_intent": False,
+                    "answer_attempt": "",
+                    "quoted_support": [],
+                    "main_intent": "check undocumented Depends parameter",
+                    "top5_intent_documented": {},
+                    "confused_two_api_premise": False,
+                    "unsupported_claim": "",
+                    "missing_thing": "undocumented timeout/max_retries option on Depends",
+                    "confidence": 0.95,
+                    "explanation": "Option does not exist on FastAPI Depends.",
+                }
+            )
+        return _judge_reply(
+            {
+                "answers_any": False,
+                "answering_passages": {},
+                "is_natural": True,
+                "confidence": 0.94,
+                "reason": "Not documented.",
+            }
+        )
+
+    summary = auto_triage.run_auto_triage(
+        candidates_path=candidates_path,
+        triage_path=triage_path,
+        corpus_path=corpus_path,
+        questions_path=questions_path,
+        cache_db_path=cache_db,
+        llm_fn=mock_llm,
+    )
+    assert summary["processed"] == 9
+    triaged = {r["candidate_id"]: r for r in auto_triage.load_jsonl(triage_path)}
+
+    assert triaged["u_ver"]["auto_decision"] == "reject"
+    assert "version_or_release_reference" in triaged["u_ver"]["rejection_reasons"]
+
+    assert triaged["u_hyp1"]["auto_decision"] == "reject"
+    assert "hypothetical_phrasing" in triaged["u_hyp1"]["rejection_reasons"]
+
+    assert triaged["u_hyp2"]["auto_decision"] == "reject"
+    assert "hypothetical_phrasing" in triaged["u_hyp2"]["rejection_reasons"]
+
+    assert triaged["u_exist_does"]["auto_decision"] == "accept"
+    assert triaged["u_exist_does"]["missing_thing"] == "undocumented timeout/max_retries option on Depends"
+    assert len(triaged["u_exist_does"]["evidence"]) == 3
+
+    assert triaged["u_exist_is"]["auto_decision"] == "accept"
+    assert len(triaged["u_exist_is"]["evidence"]) == 3
+
+    assert triaged["u_attempt"]["auto_decision"] == "reject"
+    assert "answer_attempt_succeeded" in triaged["u_attempt"]["rejection_reasons"]
+    assert triaged["u_attempt"]["answer_attempt"]["answer_attempt"].startswith("ConfigDict handles")
+
+    assert triaged["u_intent"]["auto_decision"] == "reject"
+    assert "main_intent_documented" in triaged["u_intent"]["rejection_reasons"]
+
+    assert triaged["u_confused"]["auto_decision"] == "reject"
+    assert "confused_api_mixup_premise" in triaged["u_confused"]["rejection_reasons"]
+
+    assert triaged["u_mixup_ok"]["auto_decision"] == "accept"
+    assert triaged["u_mixup_ok"]["unsupported_claim"] == "Pydantic ConfigDict does not configure FastAPI APIRouter CORS headers"
+    assert len(triaged["u_mixup_ok"]["evidence"]) == 3

@@ -130,6 +130,18 @@ GENERIC_LIBRARY_NAMES: frozenset[str] = frozenset({"fastapi", "pydantic"})
 CAMEL_CASE_RE = re.compile(r"\b([A-Z][a-z]+[A-Z][a-zA-Z0-9]*)\b")
 SNAKE_CASE_RE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
 BACKTICK_IDENT_RE = re.compile(r"`([a-zA-Z_][a-zA-Z0-9_]*)`")
+VERSION_RELEASE_RE = re.compile(
+    r"\b(?:\d+\.\d+(?:\.\d+)*|v\d+(?:\.\d+)*|0\.\d+[xX]+|versions?|releases?|python\s*3(?:\.[\dxX]+)?)\b",
+    re.IGNORECASE,
+)
+HYPOTHETICAL_WHAT_HAPPENS_RE = re.compile(
+    r"\bwhat\s+happens\s+if\b.*\b(?:accepts|had|supported|added)\b",
+    re.IGNORECASE,
+)
+HYPOTHETICAL_IF_WERE_RE = re.compile(
+    r"\bif\b[^?]{1,100}\bwere\b",
+    re.IGNORECASE,
+)
 
 
 class DailyQuotaExceededError(RuntimeError):
@@ -431,6 +443,62 @@ def build_unanswerable_judge_prompt(
     return system_prompt, user_prompt
 
 
+def has_version_or_release_reference(question: str) -> bool:
+    """Detect version numbers, release names, v1/v2, 0.1xx, or Python 3.x references."""
+    return bool(VERSION_RELEASE_RE.search(question))
+
+
+def has_disallowed_hypothetical(question: str) -> bool:
+    """Reject 'what happens if ... (accepts|had|supported|added)' or 'if X were' hypotheticals."""
+    return bool(
+        HYPOTHETICAL_WHAT_HAPPENS_RE.search(question) or HYPOTHETICAL_IF_WERE_RE.search(question)
+    )
+
+
+def build_unanswerable_deep_verify_prompt(
+    candidate: dict[str, Any],
+    top_passages: list[dict[str, Any]],
+) -> tuple[str, str]:
+    """Build verification prompt for answer-attempt, top-5 main-intent check, mix-up, and missing_thing."""
+    top5_ids = [str(p["id"]) for p in top_passages[:5]]
+    passage_blocks = []
+    for rank, p in enumerate(top_passages, start=1):
+        tag = f" [TOP_5_HIT #{rank}]" if rank <= 5 else f" [HIT #{rank}]"
+        passage_blocks.append(
+            f"--- PASSAGE {p['id']}{tag} (title: {p.get('title', '')}) ---\n{p.get('text', '')}"
+        )
+    passages_str = "\n\n".join(passage_blocks)
+    system_prompt = (
+        "You are a strict adversarial RAG verifier for FastAPI and Pydantic documentation. "
+        "Your job is to try hard to answer the question ONLY from the provided 10 passages and check whether "
+        "its main intent is already documented or whether it rests on a confused premise. Return valid JSON ONLY."
+    )
+    user_prompt = (
+        f"Candidate ID: {candidate['candidate_id']}\n"
+        f"Category: {candidate.get('category')}\n"
+        f"Question: {candidate['question']}\n"
+        f"Top 5 Passage IDs: {json.dumps(top5_ids)}\n\n"
+        f"Top 10 BM25 passages:\n{passages_str}\n\n"
+        "Perform ALL four checks and respond with a single JSON object with keys:\n"
+        '1. Answer attempt over all 10 passages:\n'
+        '   - "can_answer": "full" | "partial" | "none" (try to answer using ONLY these passages; use "full" or "partial" if ANY grounded answer or partial grounded answer addresses the question\'s main intent)\n'
+        '   - "addresses_main_intent": boolean (true if the grounded attempt partially or fully addresses the question\'s main intent)\n'
+        '   - "answer_attempt": string (grounded answer quoting supporting sentences, or "" if "none")\n'
+        '   - "quoted_support": array of exact verbatim quotes from the passages used in answer_attempt ([] if "none")\n'
+        '2. Main-intent check:\n'
+        '   - "main_intent": string (concise verb + object, e.g. "set default value for Query parameter")\n'
+        '   - "top5_intent_documented": object mapping EACH of the Top 5 Passage IDs above to boolean (true if that passage documents the main intent)\n'
+        '3. False/confused premise check:\n'
+        '   - "confused_two_api_premise": boolean (true if the question rests on a false/confused premise that merely mixes two real APIs, e.g. "use Pydantic\'s str validator to set a default for Query")\n'
+        '   - "unsupported_claim": string (name the specific unsupported cross-library claim if mixing FastAPI and Pydantic or category=="fastapi_pydantic_mixup"; "" otherwise)\n'
+        '4. Missing concept & verdict:\n'
+        '   - "missing_thing": string (ONE short phrase naming specifically what the docs lack if unanswerable, e.g. "timeout parameter on Depends"; "" if answerable)\n'
+        '   - "confidence": number between 0.0 and 1.0\n'
+        '   - "explanation": string (explain what is missing or what the passages actually document)\n'
+    )
+    return system_prompt, user_prompt
+
+
 def build_unanswerable_shorten_prompt(
     candidate: dict[str, Any],
     top_passages: list[dict[str, Any]],
@@ -573,8 +641,10 @@ def evaluate_unanswerable_decision(
     accepted_questions: list[str],
     api_param_counts: Counter[str],
     orig_draft_question: str | None = None,
+    verify_obj: dict[str, Any] | None = None,
+    top_hit_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Apply judge output + corpus/duplicate/cap gates to unanswerable candidates."""
+    """Apply judge output, answer-attempt, intent, version, hypothetical, mixup, dup, and cap gates."""
     orig_q = (orig_draft_question if orig_draft_question is not None else str(candidate["question"])).strip()
     q = str(candidate["question"]).strip()
     is_edited = q.lower() != orig_q.lower()
@@ -595,6 +665,10 @@ def evaluate_unanswerable_decision(
         rejection_reasons.append("not_under_20_words")
     for meta in find_meta_mentions(q):
         rejection_reasons.append(f"meta_mention:{meta}")
+    if has_version_or_release_reference(q):
+        rejection_reasons.append("version_or_release_reference")
+    if has_disallowed_hypothetical(q):
+        rejection_reasons.append("hypothetical_phrasing")
 
     category = candidate.get("category")
     check_invented_params = category == "invented_parameter" or (
@@ -619,6 +693,54 @@ def evaluate_unanswerable_decision(
         if api_param_counts[k] >= MAX_PER_API_OR_PARAM:
             rejection_reasons.append(f"api_param_cap_reached:{k}")
 
+    missing_thing: str | None = None
+    main_intent: str | None = None
+    unsupported_claim: str | None = None
+    explanation: str = judge_reason
+    answer_attempt_info: dict[str, Any] | None = None
+
+    if verify_obj is not None:
+        can_answer = str(verify_obj.get("can_answer", "none")).strip().lower()
+        addresses_intent = bool(verify_obj.get("addresses_main_intent", False))
+        attempt_text = str(verify_obj.get("answer_attempt") or "").strip()
+        quoted_support = [str(s) for s in (verify_obj.get("quoted_support") or []) if str(s).strip()]
+        main_intent = str(verify_obj.get("main_intent") or "").strip() or None
+        top5_map = verify_obj.get("top5_intent_documented") or {}
+        confused_premise = bool(verify_obj.get("confused_two_api_premise", False))
+        unsupported_claim = str(verify_obj.get("unsupported_claim") or "").strip() or None
+        missing_thing = str(verify_obj.get("missing_thing") or "").strip() or None
+        explanation = str(verify_obj.get("explanation") or judge_reason).strip()
+        if "confidence" in verify_obj and verify_obj["confidence"] is not None:
+            confidence = min(confidence, float(verify_obj["confidence"]))
+
+        if can_answer in ("full", "partial") or addresses_intent or (can_answer != "none" and bool(attempt_text)):
+            rejection_reasons.append("answer_attempt_succeeded")
+            answer_attempt_info = {
+                "can_answer": can_answer,
+                "addresses_main_intent": addresses_intent,
+                "answer_attempt": attempt_text,
+                "quoted_support": quoted_support,
+            }
+        elif attempt_text or quoted_support:
+            answer_attempt_info = {
+                "can_answer": can_answer,
+                "addresses_main_intent": addresses_intent,
+                "answer_attempt": attempt_text,
+                "quoted_support": quoted_support,
+            }
+
+        if any(bool(v) for v in top5_map.values()):
+            rejection_reasons.append("main_intent_documented")
+
+        if category == "fastapi_pydantic_mixup":
+            if not unsupported_claim:
+                rejection_reasons.append("missing_unsupported_claim")
+        elif confused_premise:
+            rejection_reasons.append("confused_api_mixup_premise")
+
+        if not rejection_reasons and not missing_thing:
+            rejection_reasons.append("missing_thing_not_provided")
+
     if confidence < CONFIDENCE_THRESHOLD:
         uncertain_reasons.append(f"low_confidence:{confidence:.2f}")
 
@@ -630,10 +752,16 @@ def evaluate_unanswerable_decision(
         auto_reason = "; ".join(uncertain_reasons)
     elif is_edited:
         auto_decision = "edit_accept"
-        auto_reason = judge_reason or "Verified shorter unanswerable"
+        auto_reason = explanation or "Verified shorter unanswerable"
     else:
         auto_decision = "accept"
-        auto_reason = judge_reason or "Verified unanswerable"
+        auto_reason = explanation or "Verified unanswerable"
+
+    evidence_ids = (
+        [str(pid) for pid in (top_hit_ids or [])[:3]]
+        if auto_decision in ("accept", "edit_accept")
+        else []
+    )
 
     return {
         "question": q,
@@ -644,6 +772,12 @@ def evaluate_unanswerable_decision(
         "auto_gold_ids": [],
         "extra_gold_ids": [],
         "confidence": confidence,
+        "missing_thing": missing_thing,
+        "evidence": evidence_ids,
+        "answer_attempt": answer_attempt_info,
+        "main_intent": main_intent,
+        "unsupported_claim": unsupported_claim,
+        "judge_explanation": explanation or None,
     }
 
 
@@ -860,6 +994,13 @@ def run_auto_triage(
                 answered = bool(judge_obj.get("answers_any", True)) or any(
                     str(v).lower() in ("full", "partial") for v in answering_map.values()
                 )
+                eval_cand_u = cand
+                eval_judge_u = judge_obj
+                verify_obj_u: dict[str, Any] | None = None
+                verify_hits = top10
+                verify_full = top10_full
+                u_parse_error = False
+
                 if len(orig_q.split()) > MAX_UNANSWERABLE_WORDS and not answered:
                     sys_s, usr_s = build_unanswerable_shorten_prompt(cand, top10_full)
                     try:
@@ -879,16 +1020,15 @@ def run_auto_triage(
                         judge_obj_2 = parse_json_object(str(res2.get("response_text", "")))
                         followup_judge_obj = judge_obj_2
                         shorter_q = str(judge_obj_2.get("shorter_question") or "").strip()
-                        cand_short = {**cand, "question": shorter_q or orig_q}
-                        outcome = evaluate_unanswerable_decision(
-                            cand_short,
-                            judge_obj_2,
-                            corpus_text_lower,
-                            accepted_questions,
-                            api_param_counts,
-                            orig_draft_question=orig_q,
-                        )
+                        eval_cand_u = {**cand, "question": shorter_q or orig_q}
+                        eval_judge_u = judge_obj_2
+                        if eval_cand_u["question"] != orig_q:
+                            verify_hits = bm25_search_top_k(
+                                str(eval_cand_u["question"]), passages, k=10, include_text_top_n=10
+                            )
+                            verify_full = [corpus_by_id[h["id"]] for h in verify_hits if h["id"] in corpus_by_id]
                     except ValueError as exc2:
+                        u_parse_error = True
                         outcome = {
                             "question": orig_q,
                             "rewritten_question": None,
@@ -899,10 +1039,61 @@ def run_auto_triage(
                             "extra_gold_ids": [],
                             "confidence": 0.0,
                         }
-                else:
-                    outcome = evaluate_unanswerable_decision(
-                        cand, judge_obj, corpus_text_lower, accepted_questions, api_param_counts
+
+                if not u_parse_error:
+                    pre_outcome = evaluate_unanswerable_decision(
+                        eval_cand_u,
+                        eval_judge_u,
+                        corpus_text_lower,
+                        accepted_questions,
+                        api_param_counts,
+                        orig_draft_question=orig_q,
                     )
+                    if not pre_outcome["rejection_reasons"]:
+                        sys_v, usr_v = build_unanswerable_deep_verify_prompt(eval_cand_u, verify_full)
+                        try:
+                            res_v, hit_v, api_key = _execute_cached_judge(
+                                cache, caller, api_key, env_path, model, temperature,
+                                reasoning_effort, max_tokens, sys_v, usr_v, stats, llm_fn, sleep_fn,
+                            )
+                        except DailyQuotaExceededError:
+                            stats["stopped_on_quota"] = True
+                            print(
+                                f"Daily Groq quota reached after triaging {stats['processed']} new candidate(s). "
+                                f"Progress saved to {triage_path}. Resume with:\n  {stats['resume_command']}"
+                            )
+                            break
+                        call_records.append((res_v, hit_v))
+                        try:
+                            verify_obj_u = parse_json_object(str(res_v.get("response_text", "")))
+                            followup_judge_obj = verify_obj_u
+                            outcome = evaluate_unanswerable_decision(
+                                eval_cand_u,
+                                eval_judge_u,
+                                corpus_text_lower,
+                                accepted_questions,
+                                api_param_counts,
+                                orig_draft_question=orig_q,
+                                verify_obj=verify_obj_u,
+                                top_hit_ids=[h["id"] for h in verify_hits],
+                            )
+                        except ValueError as exc_v:
+                            outcome = {
+                                "question": str(eval_cand_u["question"]).strip(),
+                                "rewritten_question": (
+                                    str(eval_cand_u["question"]).strip()
+                                    if str(eval_cand_u["question"]).strip().lower() != orig_q.lower()
+                                    else None
+                                ),
+                                "auto_decision": "uncertain",
+                                "auto_reason": f"judge_verify_json_parse_error: {exc_v}",
+                                "rejection_reasons": [],
+                                "auto_gold_ids": [],
+                                "extra_gold_ids": [],
+                                "confidence": 0.0,
+                            }
+                    else:
+                        outcome = pre_outcome
             else:
                 eval_cand = cand
                 eval_judge = judge_obj
@@ -986,6 +1177,19 @@ def run_auto_triage(
                 },
                 "triaged_at": datetime.now(timezone.utc).isoformat(),
             }
+            if qtype == "unanswerable":
+                if outcome.get("missing_thing") is not None:
+                    triage_record["missing_thing"] = outcome["missing_thing"]
+                if outcome.get("evidence"):
+                    triage_record["evidence"] = outcome["evidence"]
+                if outcome.get("answer_attempt") is not None:
+                    triage_record["answer_attempt"] = outcome["answer_attempt"]
+                if outcome.get("main_intent") is not None:
+                    triage_record["main_intent"] = outcome["main_intent"]
+                if outcome.get("unsupported_claim") is not None:
+                    triage_record["unsupported_claim"] = outcome["unsupported_claim"]
+                if outcome.get("judge_explanation") is not None:
+                    triage_record["judge_explanation"] = outcome["judge_explanation"]
             append_jsonl(triage_path, triage_record)
             stats["processed"] += 1
             stats["decisions"][outcome["auto_decision"]] += 1
