@@ -34,10 +34,13 @@ Each line in `data/questions.jsonl` is a JSON object with:
 
 ### `unanswerable` (Unanswerable)
 - Cannot be answered from `data/corpus.jsonl` (`answerable: false`, `gold_ids: []`).
-- Must cover all three realistic failure modes:
+- **Automatically drafted categories (`scripts/draft_candidates.py`):**
+  1. **Invented parameter on a real API:** Asks about a plausible-sounding but nonexistent keyword argument or configuration option on a real FastAPI or Pydantic API (e.g., `Query(coerce_empty=True)` or `ConfigDict(...)`), aligned with that API's domain and absent from the corpus.
+  2. **Feature from another framework not discussed in the corpus:** Asks whether FastAPI or Pydantic provides a genuine feature from an external framework (such as Django, Flask, Express, Flask-Smorest, Marshmallow, or SQLAlchemy) that is not documented in `data/corpus.jsonl`, without inventing artificial cross-framework runtime integrations.
+- **Written by hand (`scripts/label_cli.py` / manual curation):**
   1. **Topic exists, requested fact absent:** The corpus covers the feature or class, but omits the specific detail asked (e.g., an undocumented internal limit, performance threshold, or behavior of an excluded API reference class).
-  2. **Feature belongs to a different documentation version:** Asks about behavior specific to an older or newer version not documented in the frozen FastAPI `0.168.3` / Pydantic `v2.14.4` prose corpus (check `migration.md` / `versions.md` to confirm the frozen corpus genuinely lacks the answer).
-  3. **Invented parameter or feature:** Asks about a plausible-sounding but nonexistent argument, decorator option, or configuration setting (e.g., `FastAPI(strict_responses=True)` or `Field(immutable_after_init=True)`).
+  2. **FastAPI/Pydantic mix-up:** Asks about a plausible but unsupported interaction or division of responsibility between two real named FastAPI and Pydantic APIs (`fastapi_pydantic_mixup` is disabled in automatic candidate drafting and reserved for manual authoring).
+  3. **Version-specific question:** Asks about behavior specific to an older or newer version not documented in the frozen FastAPI `0.168.3` / Pydantic `v2.14.4` prose corpus (verify manually against the corpus rather than relying on bare version numbers as automated negative shortcuts).
 
 ## 3. Target Dataset Ratios & Why They Matter
 

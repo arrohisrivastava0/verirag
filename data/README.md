@@ -1,11 +1,11 @@
 # VeriRAG Data Directory
 
-Contents of `data/` (`data/README.md` is tracked in git; generated/raw data files and question records are gitignored):
+Contents of `data/` (`data/README.md`, `data/questions.jsonl`, and `data/dup_clusters.json` are tracked in git; all other generated, raw, draft, candidate, and cache files in `data/` are gitignored via `/data/*`):
 
 - `raw/`: Pinned raw documentation sources and `LICENSE` files (`fastapi` tag `0.168.3`, `pydantic` tag `v2.14.4`).
 - `corpus.jsonl`: Frozen chunked corpus (2,078 passages). See `docs/corpus.md` for provenance and SHA-256 verification.
-- `dup_clusters.json`: Near-duplicate passage cluster mapping (`passage_id -> cluster_id`) at word 5-gram Jaccard `>= 0.9`.
-- `questions.jsonl`: Hand-labeled evaluation questions (created during labeling via `scripts/label_cli.py`, kept out of git).
+- `dup_clusters.json`: Near-duplicate passage cluster mapping (`passage_id -> cluster_id`) at word 5-gram Jaccard `>= 0.9` (tracked in git).
+- `questions.jsonl`: Hand-labeled evaluation questions (created during labeling via `scripts/label_cli.py`, tracked in git).
 
 ## `questions.jsonl` Format
 

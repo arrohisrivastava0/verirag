@@ -12,10 +12,11 @@ Modes:
 
 - review (`--mode review` or `review`):
   Displays each pending candidate from data/candidates.jsonl along with its
-  suggested gold passage(s) (for answerable) or top-3 keyword hits (for
-  unanswerable). Allows accepting, editing question/gold IDs/qtype, or rejecting.
-  Accepted items append to data/questions.jsonl with
-  origin="llm_draft_human_verified".
+  suggested gold passage(s) (for answerable) or BM25 keyword hits (with full text
+  for the top 2) and likely_answerable flag (for unanswerable). Allows
+  accepting, editing question/gold IDs/qtype (with top-5 BM25 alternate gold
+  suggestions on edit), or rejecting. Accepted items append to
+  data/questions.jsonl with origin="llm_draft_human_verified".
 """
 
 from __future__ import annotations
